@@ -19,8 +19,8 @@ struct FloatingStatusView: View {
             .scaleEffect(x: 1, y: state.isVisible ? 1 : 0.01, anchor: .center)
             .opacity(state.isVisible ? 1 : 0)
             .animation(.spring(duration: 0.2, bounce: 0.1), value: state.isVisible)
-            .task(id: controller.status == .recording || controller.status == .liveCapturing) {
-                guard controller.status == .recording || controller.status == .liveCapturing else { return }
+            .task(id: controller.status == .recording || controller.status.isLive) {
+                guard controller.status == .recording || controller.status.isLive else { return }
                 while !Task.isCancelled {
                     let rawLevel = controller.audioLevel
                     let normalized = Float(max(0, min(1, Double((rawLevel + 50) / 50))))
@@ -103,14 +103,17 @@ struct FloatingStatusView: View {
     @ViewBuilder
     private var pipelineContent: some View {
         switch controller.status {
-        case .recording, .liveCapturing:
-            audioBars
-        case .transcribing, .liveTranscribing, .pasting:
-            ProgressView()
-                .tint(.white)
-                .scaleEffect(0.8)
-                .frame(width: 18, height: 18)
-        case .rewriting, .liveTranslating:
+        case .loadingModels, .liveCapturing, .liveTranscribing, .liveTranslating:
+            HStack(spacing: 10) {
+                audioBars
+                Text(liveText)
+                    .font(.system(size: 12))
+                    .foregroundStyle(.white)
+                    .lineLimit(2)
+                    .truncationMode(.head)
+                    .frame(width: 183, alignment: .leading)
+            }
+        case .transcribing, .pasting, .rewriting:
             ProgressView()
                 .tint(.white)
                 .scaleEffect(0.8)
@@ -124,6 +127,11 @@ struct FloatingStatusView: View {
             Color.clear
                 .frame(width: 18, height: 18)
         }
+    }
+
+    private var liveText: String {
+        guard controller.latestLiveTranslationText.isEmpty else { return controller.latestLiveTranslationText }
+        return controller.status == .loadingModels ? "Loading model…" : "Listening…"
     }
 
     private var audioBars: some View {

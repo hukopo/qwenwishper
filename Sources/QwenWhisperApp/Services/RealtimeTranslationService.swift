@@ -39,17 +39,22 @@ private final class LiveAudioSampleStore: @unchecked Sendable {
 
 actor RealtimeTranslationService: LiveTranslating {
     private let modelManager: ModelManager
-    private let microphoneCapture = MicrophoneLiveCaptureService()
-    private let systemAudioCapture = SystemAudioCaptureService()
+    private let makeCapture: @Sendable (AudioInputSource) -> LiveAudioCapturing
 
     private var loopTask: Task<Void, Never>?
     private var sampleStore: LiveAudioSampleStore?
-    private var activeSource: AudioInputSource?
+    private var capture: LiveAudioCapturing?
     private var isStarting = false
     private var captureGeneration = 0
 
-    init(modelManager: ModelManager) {
+    init(
+        modelManager: ModelManager,
+        makeCapture: @escaping @Sendable (AudioInputSource) -> LiveAudioCapturing = { source in
+            source == .microphone ? MicrophoneLiveCaptureService() : SystemAudioCaptureService()
+        }
+    ) {
         self.modelManager = modelManager
+        self.makeCapture = makeCapture
     }
 
     func start(
@@ -58,9 +63,7 @@ actor RealtimeTranslationService: LiveTranslating {
         onTextModelProgress: @escaping @Sendable (ModelAvailability.State) -> Void,
         onUpdate: @escaping @MainActor @Sendable (LiveTranslationUpdate) -> Void
     ) async throws {
-        guard loopTask == nil, !isStarting else {
-            throw AppFailure.alreadyBusy
-        }
+        guard loopTask == nil, !isStarting else { throw AppFailure.alreadyBusy }
         isStarting = true
         defer { isStarting = false }
         let generation = captureGeneration
@@ -68,7 +71,7 @@ actor RealtimeTranslationService: LiveTranslating {
         var runtimeSettings = AppSettings.defaults
         runtimeSettings.whisperModelID = configuration.whisperModelID
         runtimeSettings.qwenModelID = configuration.qwenModelID
-        runtimeSettings.qwenEnabled = true
+        runtimeSettings.qwenEnabled = configuration.needsTextModel
 
         let whisper: WhisperRuntimeBox?
         let gigaAM: GigaAMRecognizer?
@@ -79,36 +82,23 @@ actor RealtimeTranslationService: LiveTranslating {
             whisper = try await modelManager.liveWhisperRuntime(settings: runtimeSettings) { _ in }
             gigaAM = nil
         }
-        let qwen = configuration.usesWhisperNativeTranslation
-            ? nil
-            : try await modelManager.prepareQwen(settings: runtimeSettings, progress: onTextModelProgress)
+        let qwen = configuration.needsTextModel
+            ? try await modelManager.prepareQwen(settings: runtimeSettings, progress: onTextModelProgress)
+            : nil
         if qwen != nil { onTextModelProgress(.ready) }
 
         guard captureGeneration == generation else { throw CancellationError() }
         let sampleStore = LiveAudioSampleStore()
-        self.sampleStore = sampleStore
-        activeSource = configuration.source
-
-        do {
-            switch configuration.source {
-            case .microphone:
-                microphoneCapture.onSamples = { sampleStore.append($0) }
-                microphoneCapture.onAudioLevel = onAudioLevel
-                try microphoneCapture.start()
-            case .systemAudio:
-                systemAudioCapture.onSamples = { sampleStore.append($0) }
-                systemAudioCapture.onAudioLevel = onAudioLevel
-                try await systemAudioCapture.start()
-                if captureGeneration != generation {
-                    await systemAudioCapture.stop()
-                    throw CancellationError()
-                }
-            }
-        } catch {
-            await stop()
-            throw error
+        let capture = makeCapture(configuration.source)
+        capture.onSamples = { sampleStore.append($0) }
+        capture.onAudioLevel = onAudioLevel
+        try await capture.start()
+        guard captureGeneration == generation else {
+            await capture.stop()
+            throw CancellationError()
         }
-
+        self.sampleStore = sampleStore
+        self.capture = capture
         loopTask = Task { [weak self] in
             await self?.runLoop(
                 configuration: configuration, sampleStore: sampleStore,
@@ -120,21 +110,10 @@ actor RealtimeTranslationService: LiveTranslating {
 
     func stop() async {
         captureGeneration += 1
-
-        switch activeSource {
-        case .microphone:
-            microphoneCapture.stop()
-        case .systemAudio:
-            await systemAudioCapture.stop()
-        case nil:
-            break
-        }
-
-        microphoneCapture.onSamples = nil
-        microphoneCapture.onAudioLevel = nil
-        systemAudioCapture.onSamples = nil
-        systemAudioCapture.onAudioLevel = nil
-        activeSource = nil
+        await capture?.stop()
+        capture?.onSamples = nil
+        capture?.onAudioLevel = nil
+        capture = nil
         sampleStore?.finish()
         await loopTask?.value
         loopTask = nil
@@ -257,7 +236,7 @@ actor RealtimeTranslationService: LiveTranslating {
                     continue
                 }
 
-                if configuration.usesWhisperNativeTranslation {
+                if !configuration.needsTextModel {
                     latestTranslatedText = transcriptText
                 } else if let qwenContainer {
                     do {
@@ -312,6 +291,7 @@ actor RealtimeTranslationService: LiveTranslating {
             temperatureFallbackCount: 2,
             usePrefillPrompt: true,
             detectLanguage: true,
+            skipSpecialTokens: true,
             withoutTimestamps: true,
             wordTimestamps: true,
             windowClipTime: 0,

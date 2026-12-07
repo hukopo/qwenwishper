@@ -11,13 +11,18 @@ struct LiveTranslationConfiguration: Sendable, Equatable {
         GigaAMModel(rawValue: whisperModelID) == nil && targetLanguage.usesWhisperNativeTranslation
     }
 
+    var needsTextModel: Bool { targetLanguage != .original && !usesWhisperNativeTranslation }
+
     var speechModelTitle: String { ModelCatalog.speechModelTitle(whisperModelID) }
 
     var translationEngineTitle: String {
-        usesWhisperNativeTranslation ? speechModelTitle : ModelCatalog.textModelTitle(qwenModelID)
+        needsTextModel ? ModelCatalog.textModelTitle(qwenModelID) : speechModelTitle
     }
 
     var translationDescription: String {
+        if targetLanguage == .original {
+            return "\(speechModelTitle) shows live text in the original language."
+        }
         if usesWhisperNativeTranslation {
             return "\(speechModelTitle) translates speech directly into \(targetLanguage.title)."
         }
@@ -86,6 +91,14 @@ protocol ModelRuntimeManaging: Sendable {
     /// No-op otherwise. Safe to call concurrently.
     func preloadQwenIfCached(settings: AppSettings, progress: @escaping @Sendable (ModelAvailability.State) -> Void) async
 
+}
+
+/// A live audio feed delivering 16 kHz mono samples (microphone, system audio, or a file in tests).
+protocol LiveAudioCapturing: AnyObject, Sendable {
+    var onAudioLevel: (@Sendable (Float) -> Void)? { get set }
+    var onSamples: (@Sendable ([Float]) -> Void)? { get set }
+    func start() async throws
+    func stop() async
 }
 
 protocol LiveTranslating: Sendable {

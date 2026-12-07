@@ -119,16 +119,16 @@ private struct GeneralTab: View {
                 Text(controller.liveTranslationConfiguration.translationDescription)
                     .font(.caption)
                     .foregroundStyle(.secondary)
-                if !controller.settings.qwenEnabled && !controller.liveTranslationConfiguration.usesWhisperNativeTranslation {
+                if !controller.settings.qwenEnabled && controller.liveTranslationConfiguration.needsTextModel {
                     Text("Live translation uses the text model while dictation rewriting is off.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
-                Text(controller.canEditLiveTranslationSettings
-                     ? "The target language applies to live translation started from the menu bar. The global shortcut toggles dictation."
-                     : "Stop the live session to change its target language.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                if !controller.canEditLiveTranslationSettings {
+                    Text("Stop the live session to change its target language.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
             }
 
             AccessibilityPermissionRow(controller: controller)

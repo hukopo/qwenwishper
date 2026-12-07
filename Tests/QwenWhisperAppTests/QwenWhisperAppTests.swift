@@ -126,7 +126,7 @@ func gigaAMModelsAppearAlongsideExistingWhisperPresets() {
 }
 
 @Test(arguments: GigaAMModel.allCases)
-func gigaAMDescribesQwenTranslationForEveryTarget(_ model: GigaAMModel) {
+func gigaAMUsesQwenOnlyWhenTranslationIsRequested(_ model: GigaAMModel) {
     for language in TranslationTargetLanguage.allCases {
         let configuration = LiveTranslationConfiguration(
             source: .microphone, targetLanguage: language, whisperModelID: model.rawValue,
@@ -134,8 +134,9 @@ func gigaAMDescribesQwenTranslationForEveryTarget(_ model: GigaAMModel) {
         )
         #expect(!configuration.usesWhisperNativeTranslation)
         #expect(configuration.translationDescription.contains(model.preset.title))
-        #expect(configuration.translationDescription.contains("Qwen"))
-        #expect(configuration.translationDescription.contains(language.title))
+        #expect(configuration.needsTextModel == (language != .original))
+        #expect(configuration.translationDescription.contains("Qwen") == (language != .original))
+        if language != .original { #expect(configuration.translationDescription.contains(language.title)) }
     }
 }
 
@@ -578,6 +579,7 @@ private actor MockLiveTranslator: LiveTranslating {
     private(set) var startCallCount = 0
     private(set) var stopCallCount = 0
     private var publish: (@MainActor @Sendable (LiveTranslationUpdate) -> Void)?
+    private var translates = false
 
     func start(
         configuration: LiveTranslationConfiguration,
@@ -588,17 +590,22 @@ private actor MockLiveTranslator: LiveTranslating {
         startCallCount += 1
         publish = onUpdate
         onAudioLevel(-24)
-        if !configuration.usesWhisperNativeTranslation { onTextModelProgress(.ready) }
+        translates = configuration.needsTextModel
+        if translates { onTextModelProgress(.ready) }
         await onUpdate(.init(
             transcriptText: "hello world",
-            translatedText: configuration.usesWhisperNativeTranslation ? "hello world" : "привет мир",
+            translatedText: translates ? "привет мир" : "hello world",
             isFinal: false
         ))
     }
 
     func stop() async {
         stopCallCount += 1
-        await publish?(.init(transcriptText: "hello world and goodbye", translatedText: "привет, мир, и пока", isFinal: true))
+        await publish?(.init(
+            transcriptText: "hello world and goodbye",
+            translatedText: translates ? "привет, мир, и пока" : "hello world and goodbye",
+            isFinal: true
+        ))
         publish = nil
     }
 }
@@ -643,6 +650,9 @@ func appControllerStartsAndStopsLiveTranslationWithInjectedService() async throw
     #expect(controller.liveTranslationSnapshot?.configuration.targetLanguage == .russian)
     #expect(controller.liveTextModelStatus == .ready)
     #expect(await liveTranslator.startCallCount == 1)
+    await controller.toggleRecording()
+    #expect(!controller.isRecordingActive)
+    #expect(controller.isLiveTranslationActive)
 
     await controller.toggleLiveTranslation()
 
@@ -650,4 +660,56 @@ func appControllerStartsAndStopsLiveTranslationWithInjectedService() async throw
     #expect(controller.status == PipelineStatus.idle)
     #expect(controller.liveTranslationSnapshot?.translatedText == "привет, мир, и пока")
     #expect(await liveTranslator.stopCallCount == 1)
+}
+
+@MainActor
+@Test
+func hotkeyInLiveModeShowsTextThenPastesItOnStop() async throws {
+    let defaults = UserDefaults(suiteName: #function)!
+    defaults.removePersistentDomain(forName: #function)
+    let liveTranslator = MockLiveTranslator()
+    let injector = MockTextInjector()
+    var settings = AppSettings.defaults
+    settings.hotkeyStartsLive = true
+    settings.liveTranslationTargetLanguage = .original
+    settings.pasteDelayMs = 0
+
+    let controller = AppController(
+        settings: settings,
+        dependencies: .init(
+            settingsStore: SettingsStore(defaults: defaults),
+            logger: AppLogger(),
+            permissionManager: MockPermissionManager(microphoneAllowed: true, accessibilityAllowed: true, screenCaptureAllowed: true),
+            launchAtLoginService: MockLaunchAtLoginService(),
+            hotkeyMonitor: MockHotkeyMonitor(),
+            audioCaptureService: MockAudioCaptureService(durationSeconds: 1),
+            speechRecognizer: MockSpeechRecognizer(resultText: "ignored"),
+            textRewriter: MockTextRewriter(resultText: "ignored"),
+            textInjector: injector,
+            modelRuntime: MockModelRuntime(),
+            liveTranslator: liveTranslator
+        )
+    )
+
+    await controller.handleHotkey()
+    #expect(controller.isLiveTranslationActive)
+    #expect(!controller.isRecordingActive)
+
+    await controller.handleHotkey()
+    #expect(!controller.isLiveTranslationActive)
+    #expect(injector.insertedTexts == ["hello world and goodbye"])
+}
+
+@Test
+func downsamplerKeepsConvertingEveryMicBuffer() throws {
+    // Mic taps deliver many small 48 kHz buffers; each one must come out as ~1/3 as many 16 kHz samples.
+    let format = AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 1)!
+    let downsampler = LivePCMDownsampler()
+    for _ in 0 ..< 5 {
+        let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 4_800)!
+        buffer.frameLength = 4_800
+        for i in 0 ..< 4_800 { buffer.floatChannelData![0][i] = sin(Float(i) * 0.05) * 0.5 }
+        let samples = downsampler.convert(buffer)
+        #expect(samples.count > 1_200, "buffer converted to only \(samples.count) samples")
+    }
 }

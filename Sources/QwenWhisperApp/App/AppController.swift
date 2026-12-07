@@ -59,6 +59,7 @@ final class AppController: ObservableObject {
     private let liveTranslator: LiveTranslating
 
     private var isProcessing = false
+    @Published private var isStartingRecording = false
     private var isRecording = false
     private var dictationAudio: DictationPreviewBuffer?
     private var dictationPreviewTask: Task<Void, Never>?
@@ -69,6 +70,7 @@ final class AppController: ObservableObject {
 
     var isRecordingActive: Bool { status == .recording }
     var isLiveTranslationActive: Bool { isRealtimeActive }
+    var latestLiveTranslationText: String { liveTranslationSnapshot?.translatedText ?? "" }
     var canEditLiveTranslationSettings: Bool { !isStartingLiveTranslation && !isRealtimeActive }
     var selectedSpeechModelTitle: String { ModelCatalog.speechModelTitle(settings.whisperModelID) }
     var textDownloadState: ModelAvailability.State {
@@ -91,7 +93,7 @@ final class AppController: ObservableObject {
     var canToggleRecording: Bool { canManageSpeechModels || isRecording }
     var canToggleLiveTranslation: Bool { !isStoppingLiveTranslation && (canManageSpeechModels || isRealtimeActive) }
     var canManageSpeechModels: Bool {
-        !isProcessing && !isRecording && !isRealtimeActive && !isStartingLiveTranslation && !isManagingSpeechModel
+        !isProcessing && !isStartingRecording && !isRecording && !isRealtimeActive && !isStartingLiveTranslation && !isManagingSpeechModel
     }
     var diagnosticsText: String {
         diagnostics
@@ -382,6 +384,14 @@ final class AppController: ObservableObject {
 
     func hotkeyPressed() {
         Task {
+            await handleHotkey()
+        }
+    }
+
+    func handleHotkey() async {
+        if isRealtimeActive || (settings.hotkeyStartsLive && !isRecording) {
+            await toggleLiveTranslation(pasteOnStop: true)
+        } else {
             await toggleRecording()
         }
     }
@@ -391,7 +401,9 @@ final class AppController: ObservableObject {
     }
 
     func toggleRecordingFromUI() {
-        hotkeyPressed()
+        Task {
+            await toggleRecording()
+        }
     }
 
     func toggleLiveTranslationFromUI() {
@@ -416,12 +428,12 @@ final class AppController: ObservableObject {
         }
     }
 
-    func toggleLiveTranslation() async {
+    func toggleLiveTranslation(pasteOnStop: Bool = false) async {
         guard canToggleLiveTranslation else { return }
         do {
             if isRealtimeActive {
                 record("Toggle requested: stop live translation.", level: .info)
-                await stopLiveTranslation()
+                try await stopLiveTranslation(pasteOnStop: pasteOnStop)
             } else {
                 guard !isProcessing, !isRecording else {
                     throw AppFailure.alreadyBusy
@@ -436,8 +448,9 @@ final class AppController: ObservableObject {
 
     private func beginRecording() async throws {
         guard canManageSpeechModels else { return }
+        isStartingRecording = true
+        defer { isStartingRecording = false }
         try await modelRuntime.ensureModelsAvailable(settings: settings, needsTextModel: false)
-        guard canManageSpeechModels else { return }
         latestWhisperText = ""
         transcriptModelID = nil
         latestQwenText = ""
@@ -447,7 +460,6 @@ final class AppController: ObservableObject {
         } else {
             microphoneGranted = await permissionManager.ensureMicrophoneAccess()
         }
-        guard canManageSpeechModels else { return }
         record("Microphone access state: \(microphoneGranted).", level: .info)
         guard microphoneGranted else {
             throw AppFailure.microphoneDenied
@@ -506,7 +518,7 @@ final class AppController: ObservableObject {
         defer { isStartingLiveTranslation = false }
         let configuration = liveTranslationConfiguration
         let sessionID = UUID()
-        try await modelRuntime.ensureModelsAvailable(settings: settings, needsTextModel: !configuration.usesWhisperNativeTranslation)
+        try await modelRuntime.ensureModelsAvailable(settings: settings, needsTextModel: configuration.needsTextModel)
 
         liveTranslationSnapshot = nil
 
@@ -529,7 +541,7 @@ final class AppController: ObservableObject {
 
         isRealtimeActive = true
         liveSessionID = sessionID
-        liveTextModelStatus = configuration.usesWhisperNativeTranslation ? nil : .idle
+        liveTextModelStatus = configuration.needsTextModel ? .idle : nil
         status = .loadingModels
         audioLevel = -160
 
@@ -556,24 +568,23 @@ final class AppController: ObservableObject {
                         translatedText: update.translatedText,
                         finishedAt: Date()
                     )
-                    self.status = .liveTranslating
+                    self.status = configuration.targetLanguage == .original ? .liveTranscribing : .liveTranslating
                 }
             )
         } catch {
-            guard isRealtimeActive else { return }
+            guard liveSessionID == sessionID, !isStoppingLiveTranslation else { return }
             isRealtimeActive = false
             liveSessionID = nil
             liveTextModelStatus = nil
             status = .idle
             throw error
         }
-
-        guard isRealtimeActive else { return }
+        guard liveSessionID == sessionID, !isStoppingLiveTranslation else { return }
         if status == .loadingModels { status = .liveCapturing }
         record("Live translation started from \(configuration.source.title). \(configuration.translationDescription)", level: .info)
     }
 
-    private func stopLiveTranslation() async {
+    private func stopLiveTranslation(pasteOnStop: Bool) async throws {
         guard isRealtimeActive, !isStoppingLiveTranslation else { return }
         isStoppingLiveTranslation = true
         await liveTranslator.stop()
@@ -582,12 +593,24 @@ final class AppController: ObservableObject {
         liveSessionID = nil
         liveTextModelStatus = nil
         audioLevel = -160
-        if case .error = status {
-            // Preserve current error state.
-        } else {
+        record("Live translation stopped.", level: .info)
+        if case .error = status { return }
+
+        let text = latestLiveTranslationText
+        guard pasteOnStop, !text.isEmpty else {
+            status = .idle
+            return
+        }
+
+        isProcessing = true
+        status = .pasting
+        defer {
+            isProcessing = false
             status = .idle
         }
-        record("Live translation stopped.", level: .info)
+        try await Task.sleep(for: .milliseconds(settings.pasteDelayMs))
+        let insertResult = try textInjector.insert(text: text)
+        record("Inserted live text using \(insertResult.method.rawValue).", level: .info)
     }
 
     private func finishRecordingAndProcess() async throws {

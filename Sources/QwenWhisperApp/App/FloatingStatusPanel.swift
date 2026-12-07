@@ -49,8 +49,16 @@ final class FloatingStatusPanel {
 
         controller.$status
             .receive(on: DispatchQueue.main)
-            .sink { [weak self] status in
-                self?.updateForStatus(status)
+            .sink { [weak self, weak controller] status in
+                guard let self else { return }
+                let wasLive = self.currentStatus.isLive
+                self.updateForStatus(status)
+                // Live session ended: put what was heard into the clipboard and show it.
+                if wasLive, !status.isLive, let text = controller?.latestLiveTranslationText, !text.isEmpty {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(text, forType: .string)
+                    self.showResult(text)
+                }
             }
             .store(in: &cancellables)
 
@@ -78,15 +86,15 @@ final class FloatingStatusPanel {
 
     private func updateForStatus(_ status: PipelineStatus) {
         currentStatus = status
-        if status == .recording, state.resultText != nil {
+        if state.resultText != nil, status == .recording || status == .loadingModels || status.isLive {
             dismissResult()
             return
         }
         guard state.resultText == nil else { return }
         switch status {
-        case .recording, .liveCapturing, .transcribing, .liveTranscribing, .rewriting, .liveTranslating, .pasting, .error:
+        case .recording, .loadingModels, .liveCapturing, .transcribing, .liveTranscribing, .rewriting, .liveTranslating, .pasting, .error:
             show()
-        case .idle, .checkingPermissions, .loadingModels:
+        case .idle, .checkingPermissions:
             hide()
         }
     }
@@ -113,7 +121,7 @@ final class FloatingStatusPanel {
 
     private func show() {
         guard let panel else { return }
-        let size = if state.resultText != nil {
+        let size = if state.resultText != nil || currentStatus == .loadingModels || currentStatus.isLive {
             Self.resultSize
         } else if currentStatus == .recording {
             Self.dictationSize

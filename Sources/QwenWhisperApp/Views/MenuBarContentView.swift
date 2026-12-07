@@ -57,11 +57,22 @@ struct MenuBarContentView: View {
                 .buttonStyle(.bordered)
                 .disabled(!controller.canToggleLiveTranslation)
 
+                Toggle("Hotkey starts live mode", isOn: Binding(
+                    get: { controller.settings.hotkeyStartsLive },
+                    set: {
+                        controller.settings.hotkeyStartsLive = $0
+                        controller.saveSettings()
+                    }
+                ))
+                .toggleStyle(.checkbox)
+                .disabled(!controller.canManageSpeechModels)
+
                 Text("\(liveConfiguration.source.title) → \(liveConfiguration.targetLanguage.title) · \(liveConfiguration.translationEngineTitle)")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
 
-                Text("\(controller.settings.hotkey.readableName) — запись / стоп (глобально) · ⌘, — настройки · ⌘Q — выход")
+                let hotkeyMode = controller.settings.hotkeyStartsLive ? "лайв-режим" : "диктовка"
+                Text("\(controller.settings.hotkey.readableName) — \(hotkeyMode) / стоп · ⌘, — настройки · ⌘Q — выход")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
             }
@@ -100,13 +111,15 @@ struct MenuBarContentView: View {
                 VStack(alignment: .leading, spacing: 10) {
                     if let live = controller.liveTranslationSnapshot {
                         let configuration = live.configuration
-                        if !configuration.usesWhisperNativeTranslation {
+                        if configuration.targetLanguage == .original || configuration.needsTextModel {
                             CopyableTextSection(title: "Live transcript · \(configuration.speechModelTitle)", text: live.transcriptText, minHeight: 70)
                         }
-                        CopyableTextSection(
-                            title: "Live translation · \(configuration.targetLanguage.title) · \(configuration.translationEngineTitle)",
-                            text: live.translatedText, minHeight: 70
-                        )
+                        if configuration.targetLanguage != .original {
+                            CopyableTextSection(
+                                title: "Live translation · \(configuration.targetLanguage.title) · \(configuration.translationEngineTitle)",
+                                text: live.translatedText, minHeight: 70
+                            )
+                        }
                     }
                     CopyableTextSection(title: controller.dictationTranscriptTitle, text: controller.latestWhisperText, minHeight: 70)
                     if controller.settings.qwenEnabled {
@@ -123,9 +136,6 @@ struct MenuBarContentView: View {
             CopyableTextSection(title: "Recent Logs", text: controller.diagnosticsText, font: .caption.monospaced(), minHeight: 120)
         }
         .padding(14)
-        .onAppear {
-            controller.start()
-        }
     }
 
 }

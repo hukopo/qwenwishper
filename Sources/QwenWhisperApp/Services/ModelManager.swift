@@ -48,6 +48,7 @@ actor ModelManager: ModelRuntimeManaging {
     private let fileManager: FileManager
     private let rootURL: URL
     private var whisperKit: WhisperRuntimeBox?
+    private var whisperPreparation: Task<Void, Error>?
     private var loadedWhisperModelID: String?
     private var gigaAMRecognizers: [GigaAMModel: GigaAMRecognizer] = [:]
     private var isDownloadingModel = false
@@ -124,8 +125,26 @@ actor ModelManager: ModelRuntimeManaging {
     }
 
     func prepareWhisper(settings: AppSettings, progress: @escaping @Sendable (ModelAvailability.State) -> Void) async throws {
+        while let preparation = whisperPreparation {
+            _ = try? await preparation.value
+        }
+        let preparation = Task {
+            defer { whisperPreparation = nil }
+            try await loadWhisperIfNeeded(settings: settings, progress: progress)
+        }
+        whisperPreparation = preparation
+        try await preparation.value
+    }
+
+    private func loadWhisperIfNeeded(
+        settings: AppSettings,
+        progress: @escaping @Sendable (ModelAvailability.State) -> Void
+    ) async throws {
         let id = settings.whisperModelID
-        if whisperKit != nil, loadedWhisperModelID == id { progress(.ready); return }
+        if whisperKit != nil, loadedWhisperModelID == id {
+            progress(.ready)
+            return
+        }
         guard let folder = validatedWhisperDirectory(settings: settings),
               let tokenizer = availableWhisperTokenizer(in: folder, id: id) else { throw missing(.speech(id)) }
         progress(.loading)

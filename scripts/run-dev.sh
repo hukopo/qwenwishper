@@ -41,13 +41,15 @@ ensure_mlx_metallib
 
 # Build (debug by default; pass --release for optimised build)
 cd "$ROOT_DIR"
+BUILD_FLAGS=()
 if [[ "${1:-}" == "--release" ]]; then
-  swift build -c release
-  BIN_DIR="$(swift build -c release --show-bin-path)"
-else
-  swift build
-  BIN_DIR="$(swift build --show-bin-path)"
+  BUILD_FLAGS+=(-c release)
 fi
+if xcrun -sdk macosx metal --version &>/dev/null; then
+  BUILD_FLAGS+=(--build-system swiftbuild)
+fi
+swift build "${BUILD_FLAGS[@]}"
+BIN_DIR="$(swift build "${BUILD_FLAGS[@]}" --show-bin-path)"
 
 # Assemble a minimal app bundle in dist/
 pkill -x "$EXECUTABLE_NAME" 2>/dev/null && sleep 0.5 || true
@@ -61,6 +63,13 @@ chmod +x "$MACOS_DIR/$EXECUTABLE_NAME"
 if [[ -f "$MLX_METALLIB_CACHE" ]]; then
   cp "$MLX_METALLIB_CACHE" "$MACOS_DIR/mlx.metallib"
 fi
+
+# SwiftBuild's Bundle.module accessor looks in Contents/Resources. Native dev
+# builds can also find the resources at their original build path.
+for bundle in "$BIN_DIR"/*.bundle(N); do
+  cp -R "$bundle" "$CONTENTS_DIR/Resources/"
+  echo "✓ bundled $(basename "$bundle")"
+done
 
 cat > "$CONTENTS_DIR/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>

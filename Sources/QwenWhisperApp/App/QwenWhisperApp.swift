@@ -4,7 +4,7 @@ import SwiftUI
 @main
 struct QwenWhisperApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
-    @StateObject private var controller = AppController()
+    @ObservedObject private var controller = AppDelegate.controller
 
     var body: some Scene {
         MenuBarExtra("QwenWhisper", systemImage: controller.status.systemImage) {
@@ -26,7 +26,12 @@ struct QwenWhisperApp: App {
 }
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
+    // Started here, not from the menu's onAppear: that only fires once the menu is opened,
+    // so the hotkey and model preload would wait for the first click.
+    @MainActor static let controller = AppController()
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
+        Self.controller.start()
     }
 }
