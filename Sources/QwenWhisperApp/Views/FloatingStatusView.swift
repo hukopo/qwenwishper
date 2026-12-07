@@ -29,7 +29,7 @@ struct FloatingStatusView: View {
             if controller.settings.liveDictationPreviewEnabled {
                 liveDictationView
             } else {
-                compactCapture(controller.microphoneHasNoSignal ? "" : "Recording audio…")
+                DictationWaveform(controller: controller)
             }
         } else {
             pipelineContent
@@ -223,9 +223,7 @@ struct FloatingStatusView: View {
     }
 
     private var audioBars: some View {
-        let floor = LiveAudioCaptureSupport.minimumAudibleLevel
-        let level = CGFloat((controller.audioLevel - floor) / (-12 - floor))
-        let normalized = min(1, max(0, level))
+        let normalized = LiveAudioCaptureSupport.meterLevel(for: controller.audioLevel)
         return HStack(alignment: .bottom, spacing: 3) {
             ForEach(0 ..< 5, id: \.self) { i in
                 RoundedRectangle(cornerRadius: 1.5)
@@ -257,6 +255,10 @@ struct FloatingStatusView: View {
         if state.resultText != nil {
             return (.black.opacity(0.85), Color.white.opacity(0.35))
         }
+        if controller.status == .recording, !controller.settings.liveDictationPreviewEnabled {
+            let border = controller.microphoneHasNoSignal ? Color.orange.opacity(0.85) : .white.opacity(0.16)
+            return (Color(white: 0.18), border)
+        }
         if controller.microphoneHasNoSignal {
             return (.black.opacity(0.9), .orange.opacity(0.85))
         }
@@ -267,6 +269,45 @@ struct FloatingStatusView: View {
             return (.black.opacity(0.85), Color(red: 0.6, green: 0.1, blue: 0.95))
         default:
             return (.black.opacity(0.85), .white.opacity(0.25))
+        }
+    }
+}
+
+private struct DictationWaveform: View {
+    @ObservedObject var controller: AppController
+    @State private var history = [CGFloat](repeating: 0, count: 40)
+
+    var body: some View {
+        let edgeDots = [CGFloat](repeating: 0, count: 4)
+        let levels = edgeDots + history + edgeDots
+        let silent = controller.microphoneHasNoSignal
+
+        VStack(spacing: 3) {
+            HStack(spacing: 5) {
+                ForEach(levels.indices, id: \.self) { index in
+                    let level = silent ? 0 : levels[index]
+                    Capsule()
+                        .fill(silent ? Color.orange.opacity(0.6) : .white.opacity(level > 0 ? 0.42 : 0.24))
+                        .frame(width: 3, height: max(3, level * 28))
+                }
+            }
+            .frame(height: 28)
+
+            if silent {
+                Text("No sound from microphone")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(.orange)
+            }
+        }
+        .frame(width: 398, height: 44)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(silent ? "No sound from microphone" : "Recording audio")
+        .task {
+            while !Task.isCancelled {
+                history.removeFirst()
+                history.append(LiveAudioCaptureSupport.meterLevel(for: controller.audioLevel))
+                try? await Task.sleep(for: .milliseconds(75))
+            }
         }
     }
 }

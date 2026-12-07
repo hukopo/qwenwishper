@@ -15,6 +15,7 @@ final class FloatingStatusPanel {
     // Fixed panel sizes — avoids relying on fittingSize before SwiftUI finishes layout.
     private static let pipelineSize = CGSize(width: 56, height: 42)
     private static let dictationSize = CGSize(width: 438, height: 122)
+    private static let waveformSize = CGSize(width: 438, height: 64)
     // text(190) + spacing(10) + button(20) + h-pad(24) = 244; 2-line text + v-pad = 52
     private static let resultSize = CGSize(width: 248, height: 52)
     private static let recoverySize = CGSize(width: 464, height: 286)
@@ -137,7 +138,7 @@ final class FloatingStatusPanel {
         } else if state.resultText != nil || currentStatus == .loadingModels || currentStatus.isLive {
             Self.resultSize
         } else if currentStatus == .recording {
-            controller?.settings.liveDictationPreviewEnabled == false ? Self.resultSize : Self.dictationSize
+            controller?.settings.liveDictationPreviewEnabled == false ? Self.waveformSize : Self.dictationSize
         } else {
             Self.pipelineSize
         }
