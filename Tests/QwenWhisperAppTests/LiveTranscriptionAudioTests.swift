@@ -10,6 +10,7 @@ private final class FileAudioCapture: LiveAudioCapturing, @unchecked Sendable {
     private(set) var finished = false
     private let samples: [Float]
     private var feeder: Task<Void, Never>?
+    private var onFailure: (@Sendable (AppFailure) -> Void)?
 
     init(url: URL) throws {
         let file = try AVAudioFile(forReading: url)
@@ -18,7 +19,8 @@ private final class FileAudioCapture: LiveAudioCapturing, @unchecked Sendable {
         samples = LivePCMDownsampler().convert(buffer)
     }
 
-    func start() async throws {
+    func start(onFailure: @escaping @Sendable (AppFailure) -> Void) async throws {
+        self.onFailure = onFailure
         let chunk = Int(LiveAudioCaptureSupport.targetSampleRate / 10)
         // Trailing silence lets the last words get decoded, as when the speaker pauses before stopping.
         let padded = samples + [Float](repeating: 0, count: chunk * 20)
@@ -36,6 +38,11 @@ private final class FileAudioCapture: LiveAudioCapturing, @unchecked Sendable {
 
     func stop() {
         feeder?.cancel()
+    }
+
+    func interrupt(with error: AppFailure) {
+        stop()
+        onFailure?(error)
     }
 }
 
@@ -74,20 +81,22 @@ func liveTranscriptionAudioShowsWordsWhileSpeakingAndEndsWithFullText() async th
         try await modelManager.installDownload(plan) { _ in }
     }
 
+    let configuration = LiveTranslationConfiguration(
+        source: .microphone,
+        targetLanguage: .original,
+        whisperModelID: modelID,
+        qwenModelID: AppSettings.defaults.qwenModelID,
+        updateInterval: .milliseconds(AppSettings.defaults.liveTranslationIntervalMs)
+    )
     try await service.start(
-        configuration: .init(
-            source: .microphone,
-            targetLanguage: .original,
-            whisperModelID: modelID,
-            qwenModelID: AppSettings.defaults.qwenModelID,
-            updateInterval: .milliseconds(AppSettings.defaults.liveTranslationIntervalMs)
-        ),
+        configuration: configuration,
         onAudioLevel: { _ in },
         onTextModelProgress: { _ in },
         onUpdate: { update in
             let finished = capture.finished
             Task { await log.add(update.translatedText, captureFinished: finished) }
-        }
+        },
+        onCaptureFailure: { error in Issue.record(error) }
     )
 
     // Wait for the audio to play out, then give the loop a moment to decode the tail.
@@ -103,5 +112,35 @@ func liveTranscriptionAudioShowsWordsWhileSpeakingAndEndsWithFullText() async th
     #expect(!updates.contains { $0.text.contains("<|") }, "Whisper special tokens leaked into the text")
     for word in ["проверка", "погода", "парк"] {
         #expect(finalText.contains(word), "final text is missing \"\(word)\": \(finalText)")
+    }
+
+    let interruptedCapture = try FileAudioCapture(url: fixture)
+    let interruptedService = RealtimeTranslationService(modelManager: modelManager, makeCapture: { _ in interruptedCapture })
+    var systemAudioConfiguration = configuration
+    systemAudioConfiguration.source = .systemAudio
+    let error = AppFailure.systemAudioInterrupted("Test audio source disconnected.")
+    let (failures, reporter) = AsyncStream.makeStream(of: AppFailure.self)
+    let timeout = Task {
+        try? await Task.sleep(for: .seconds(30))
+        reporter.finish()
+    }
+    defer { timeout.cancel() }
+    try await interruptedService.start(
+        configuration: systemAudioConfiguration,
+        onAudioLevel: { _ in },
+        onTextModelProgress: { _ in },
+        onUpdate: { update in
+            #expect(!update.isFinal)
+            interruptedCapture.interrupt(with: error)
+        },
+        onCaptureFailure: { failure in
+            reporter.yield(failure)
+            reporter.finish()
+        }
+    )
+    var failuresIterator = failures.makeAsyncIterator()
+    #expect(await failuresIterator.next() == error)
+    await #expect(throws: error) {
+        try await interruptedService.stop()
     }
 }

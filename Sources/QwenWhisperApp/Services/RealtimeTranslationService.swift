@@ -6,6 +6,7 @@ private final class LiveAudioSampleStore: @unchecked Sendable {
     private let lock = NSLock()
     private var samples: [Float] = []
     private var finished = false
+    private var failure: AppFailure?
 
     func append(_ newSamples: [Float]) {
         lock.withLock {
@@ -20,6 +21,17 @@ private final class LiveAudioSampleStore: @unchecked Sendable {
 
     func finish() {
         lock.withLock { finished = true }
+    }
+
+    func fail(_ error: AppFailure) {
+        lock.withLock {
+            failure = failure ?? error
+            finished = true
+        }
+    }
+
+    func checkFailure() throws {
+        if let error = lock.withLock({ failure }) { throw error }
     }
 
     func trim(confirmedSeconds: Double, overlapSeconds: Double) -> Int {
@@ -66,7 +78,8 @@ actor RealtimeTranslationService: LiveTranslating {
         configuration: LiveTranslationConfiguration,
         onAudioLevel: @escaping @Sendable (Float) -> Void,
         onTextModelProgress: @escaping @Sendable (ModelAvailability.State) -> Void,
-        onUpdate: @escaping @MainActor @Sendable (LiveTranslationUpdate) -> Void
+        onUpdate: @escaping @MainActor @Sendable (LiveTranslationUpdate) -> Void,
+        onCaptureFailure: @escaping @MainActor @Sendable (AppFailure) async -> Void
     ) async throws {
         guard loopTask == nil, !isStarting else { throw AppFailure.alreadyBusy }
         isStarting = true
@@ -94,9 +107,13 @@ actor RealtimeTranslationService: LiveTranslating {
         let capture = makeCapture(configuration.source)
         capture.onSamples = { sampleStore.append($0) }
         capture.onAudioLevel = onAudioLevel
-        try await capture.start()
+        try await capture.start { error in
+            // Record the failure before notifying the UI so a concurrent Stop cannot return partial text.
+            sampleStore.fail(error)
+            Task { await onCaptureFailure(error) }
+        }
         guard captureGeneration == generation else {
-            await capture.stop()
+            try? await capture.stop()
             throw CancellationError()
         }
         self.sampleStore = sampleStore
@@ -112,16 +129,24 @@ actor RealtimeTranslationService: LiveTranslating {
 
     func stop() async throws -> String? {
         captureGeneration += 1
-        await capture?.stop()
-        capture?.onSamples = nil
-        capture?.onAudioLevel = nil
-        capture = nil
-        sampleStore?.finish()
         defer {
+            capture = nil
             loopTask = nil
             sampleStore = nil
         }
-        return try await loopTask?.value
+        do {
+            try await capture?.stop()
+            try sampleStore?.checkFailure()
+            sampleStore?.finish()
+            let finalText = try await loopTask?.value
+            try sampleStore?.checkFailure()
+            return finalText
+        } catch {
+            loopTask?.cancel()
+            _ = await loopTask?.result
+            try sampleStore?.checkFailure()
+            throw error
+        }
     }
 
     private func runLoop(
@@ -147,6 +172,7 @@ actor RealtimeTranslationService: LiveTranslating {
 
         while !Task.isCancelled {
             let (currentBuffer, finished) = sampleStore.snapshot()
+            try sampleStore.checkFailure()
             do {
                 let nextBufferSize = currentBuffer.count - lastBufferSize
                 let nextBufferSeconds = Double(nextBufferSize) / LiveAudioCaptureSupport.targetSampleRate
@@ -158,6 +184,7 @@ actor RealtimeTranslationService: LiveTranslating {
                             confirmedText: confirmedText, transcript: final.transcriptText, translate: translate
                         )
                     }
+                    try sampleStore.checkFailure()
                     final.isFinal = true
                     await onUpdate(final)
                     return final.translatedText
@@ -263,6 +290,7 @@ actor RealtimeTranslationService: LiveTranslating {
                 }
 
                 try Task.checkCancellation()
+                try sampleStore.checkFailure()
                 let update = LiveTranslationUpdate(
                     transcriptText: transcriptText,
                     translatedText: translatedText,
@@ -275,6 +303,7 @@ actor RealtimeTranslationService: LiveTranslating {
                     return translatedText
                 }
             } catch {
+                try sampleStore.checkFailure()
                 DiagnosticTrace.write("Realtime translation loop error: \(error.localizedDescription)")
                 if finished { throw error }
                 lastBufferSize = 0

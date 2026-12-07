@@ -97,8 +97,8 @@ protocol ModelRuntimeManaging: Sendable {
 protocol LiveAudioCapturing: AnyObject, Sendable {
     var onAudioLevel: (@Sendable (Float) -> Void)? { get set }
     var onSamples: (@Sendable ([Float]) -> Void)? { get set }
-    func start() async throws
-    func stop() async
+    func start(onFailure: @escaping @Sendable (AppFailure) -> Void) async throws
+    func stop() async throws
 }
 
 protocol LiveTranslating: Sendable {
@@ -106,7 +106,8 @@ protocol LiveTranslating: Sendable {
         configuration: LiveTranslationConfiguration,
         onAudioLevel: @escaping @Sendable (Float) -> Void,
         onTextModelProgress: @escaping @Sendable (ModelAvailability.State) -> Void,
-        onUpdate: @escaping @MainActor @Sendable (LiveTranslationUpdate) -> Void
+        onUpdate: @escaping @MainActor @Sendable (LiveTranslationUpdate) -> Void,
+        onCaptureFailure: @escaping @MainActor @Sendable (AppFailure) async -> Void
     ) async throws
 
     func stop() async throws -> String?

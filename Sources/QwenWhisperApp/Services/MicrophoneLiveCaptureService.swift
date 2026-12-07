@@ -9,7 +9,7 @@ final class MicrophoneLiveCaptureService: NSObject, LiveAudioCapturing, @uncheck
     private var downsampler: LivePCMDownsampler?
     private var activeSamplesHandler: (@Sendable ([Float]) -> Void)?
 
-    func start() throws {
+    func start(onFailure _: @escaping @Sendable (AppFailure) -> Void = { _ in }) throws {
         guard engine == nil else {
             throw AppFailure.alreadyBusy
         }

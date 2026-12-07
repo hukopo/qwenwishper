@@ -53,11 +53,11 @@ final class FloatingStatusPanel {
                 guard let self else { return }
                 let wasLive = self.currentStatus.isLive
                 self.updateForStatus(status)
-                // Live session ended: put what was heard into the clipboard and show it.
-                if wasLive, !status.isLive, let text = controller?.latestLiveTranslationText, !text.isEmpty {
+                if wasLive, !status.isLive,
+                   let result = controller?.liveTranslationSnapshot, result.isFinal, !result.translatedText.isEmpty {
                     NSPasteboard.general.clearContents()
-                    NSPasteboard.general.setString(text, forType: .string)
-                    self.showResult(text)
+                    NSPasteboard.general.setString(result.translatedText, forType: .string)
+                    self.showResult(result.translatedText)
                 }
             }
             .store(in: &cancellables)

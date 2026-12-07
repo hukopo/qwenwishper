@@ -9,9 +9,10 @@ final class SystemAudioCaptureService: NSObject, SCStreamOutput, SCStreamDelegat
 
     private let sampleHandlerQueue = DispatchQueue(label: "qwenwhisper.system-audio.samples")
     private let downsampler = LivePCMDownsampler()
+    private var onFailure: (@Sendable (AppFailure) -> Void)?
     private var stream: SCStream?
 
-    func start() async throws {
+    func start(onFailure: @escaping @Sendable (AppFailure) -> Void) async throws {
         guard stream == nil else {
             throw AppFailure.alreadyBusy
         }
@@ -34,14 +35,19 @@ final class SystemAudioCaptureService: NSObject, SCStreamOutput, SCStreamDelegat
 
         let stream = SCStream(filter: filter, configuration: configuration, delegate: self)
         try stream.addStreamOutput(self, type: .audio, sampleHandlerQueue: sampleHandlerQueue)
+        self.onFailure = onFailure
         try await stream.startCapture()
         self.stream = stream
     }
 
-    func stop() async {
+    func stop() async throws {
         guard let stream else { return }
         self.stream = nil
-        try? await stream.stopCapture()
+        do {
+            try await stream.stopCapture()
+        } catch {
+            throw AppFailure.systemAudioInterrupted(error.localizedDescription)
+        }
         sampleHandlerQueue.sync {
             let tail = downsampler.finish()
             if !tail.isEmpty { onSamples?(tail) }
@@ -49,7 +55,7 @@ final class SystemAudioCaptureService: NSObject, SCStreamOutput, SCStreamDelegat
     }
 
     func stream(_ stream: SCStream, didStopWithError error: Error) {
-        DiagnosticTrace.write("SystemAudioCaptureService stream stopped: \(error.localizedDescription)")
+        onFailure?(.systemAudioInterrupted(error.localizedDescription))
     }
 
     func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of outputType: SCStreamOutputType) {

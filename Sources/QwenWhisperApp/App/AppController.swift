@@ -566,9 +566,18 @@ final class AppController: ObservableObject {
                         configuration: configuration,
                         transcriptText: update.transcriptText,
                         translatedText: update.translatedText,
+                        isFinal: update.isFinal,
                         finishedAt: Date()
                     )
                     self.status = configuration.targetLanguage == .original ? .liveTranscribing : .liveTranslating
+                },
+                onCaptureFailure: { [weak self] error in
+                    guard let self, self.liveSessionID == sessionID else { return }
+                    self.liveSessionID = nil
+                    self.liveTranslationSnapshot?.translatedText = ""
+                    self.liveTranslationSnapshot?.isFinal = false
+                    self.handle(error)
+                    try? await self.stopLiveTranslation(pasteOnStop: false)
                 }
             )
         } catch {
@@ -600,6 +609,8 @@ final class AppController: ObservableObject {
             finalText = try await liveTranslator.stop()
         } catch {
             liveTranslationSnapshot?.translatedText = ""
+            liveTranslationSnapshot?.isFinal = false
+            if case .error = status { return }
             throw error
         }
 

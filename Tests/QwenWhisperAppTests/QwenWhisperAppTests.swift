@@ -580,6 +580,7 @@ private actor MockLiveTranslator: LiveTranslating {
     private(set) var startCallCount = 0
     private(set) var stopCallCount = 0
     private var publish: (@MainActor @Sendable (LiveTranslationUpdate) -> Void)?
+    private var reportCaptureFailure: (@MainActor @Sendable (AppFailure) async -> Void)?
     private var translates = false
 
     init(finalizes: Bool = true) {
@@ -590,10 +591,12 @@ private actor MockLiveTranslator: LiveTranslating {
         configuration: LiveTranslationConfiguration,
         onAudioLevel: @escaping @Sendable (Float) -> Void,
         onTextModelProgress: @escaping @Sendable (ModelAvailability.State) -> Void,
-        onUpdate: @escaping @MainActor @Sendable (LiveTranslationUpdate) -> Void
+        onUpdate: @escaping @MainActor @Sendable (LiveTranslationUpdate) -> Void,
+        onCaptureFailure: @escaping @MainActor @Sendable (AppFailure) async -> Void
     ) async throws {
         startCallCount += 1
         publish = onUpdate
+        reportCaptureFailure = onCaptureFailure
         onAudioLevel(-24)
         translates = configuration.needsTextModel
         if translates { onTextModelProgress(.ready) }
@@ -602,6 +605,10 @@ private actor MockLiveTranslator: LiveTranslating {
             translatedText: translates ? "привет мир" : "hello world",
             isFinal: false
         ))
+    }
+
+    func interruptCapture(_ error: AppFailure) async {
+        await reportCaptureFailure?(error)
     }
 
     func stop() async throws -> String? {
@@ -712,11 +719,54 @@ func hotkeyPastesOnlyWhenLiveTranslationFinishes(finalizes: Bool) async throws {
     await controller.handleHotkey()
     #expect(!controller.isLiveTranslationActive)
     #expect(injector.insertedTexts == (finalizes ? ["привет, мир, и пока"] : []))
+    #expect(controller.liveTranslationSnapshot?.isFinal == finalizes)
     #expect(controller.liveTranslationSnapshot?.transcriptText == "hello world and goodbye")
     if !finalizes {
         #expect(controller.liveTranslationSnapshot?.translatedText == "")
         #expect(controller.status == .error(AppFailure.translationFailed("Could not translate the final words.").localizedDescription))
     }
+}
+
+@MainActor
+@Test
+func systemAudioInterruptionShowsErrorAndDoesNotPastePartialText() async {
+    let liveTranslator = MockLiveTranslator()
+    let injector = MockTextInjector()
+    var settings = AppSettings.defaults
+    settings.hotkeyStartsLive = true
+    settings.liveAudioSource = .systemAudio
+    settings.pasteDelayMs = 0
+
+    let controller = AppController(
+        settings: settings,
+        dependencies: .init(
+            settingsStore: SettingsStore(defaults: UserDefaults(suiteName: #function)!),
+            logger: AppLogger(),
+            permissionManager: MockPermissionManager(microphoneAllowed: true, accessibilityAllowed: true, screenCaptureAllowed: true),
+            launchAtLoginService: MockLaunchAtLoginService(),
+            hotkeyMonitor: MockHotkeyMonitor(),
+            audioCaptureService: MockAudioCaptureService(durationSeconds: 1),
+            speechRecognizer: MockSpeechRecognizer(resultText: "ignored"),
+            textRewriter: MockTextRewriter(resultText: "ignored"),
+            textInjector: injector,
+            modelRuntime: MockModelRuntime(),
+            liveTranslator: liveTranslator
+        )
+    )
+
+    await controller.handleHotkey()
+    #expect(controller.latestLiveTranslationText == "hello world")
+
+    let error = AppFailure.systemAudioInterrupted("The audio source disconnected.")
+    await liveTranslator.interruptCapture(error)
+
+    #expect(controller.status == .error(error.localizedDescription))
+    #expect(!controller.isLiveTranslationActive)
+    #expect(controller.liveTranslationSnapshot?.transcriptText == "hello world")
+    #expect(controller.liveTranslationSnapshot?.isFinal == false)
+    #expect(controller.latestLiveTranslationText.isEmpty)
+    #expect(injector.insertedTexts.isEmpty)
+    #expect(await liveTranslator.stopCallCount == 1)
 }
 
 @Test

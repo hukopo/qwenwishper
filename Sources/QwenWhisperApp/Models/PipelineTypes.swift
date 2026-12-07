@@ -97,6 +97,7 @@ struct LiveTranslationSnapshot: Sendable, Equatable {
     var configuration: LiveTranslationConfiguration
     var transcriptText: String
     var translatedText: String
+    var isFinal: Bool
     var finishedAt: Date
 }
 
@@ -187,6 +188,7 @@ enum PipelineStatus: Equatable {
 enum AppFailure: LocalizedError, Equatable {
     case microphoneDenied
     case screenCaptureDenied
+    case systemAudioInterrupted(String)
     case accessibilityDenied
     case alreadyBusy
     case recordingNotActive
@@ -205,6 +207,8 @@ enum AppFailure: LocalizedError, Equatable {
             "Microphone access is required."
         case .screenCaptureDenied:
             "Screen Recording access is required for system-audio capture."
+        case .systemAudioInterrupted(let message):
+            "System audio was interrupted. \(message)"
         case .accessibilityDenied:
             "Accessibility access is required for text insertion."
         case .alreadyBusy:
