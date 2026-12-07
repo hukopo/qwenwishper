@@ -38,11 +38,13 @@ final class SystemAudioCaptureService: NSObject, SCStreamOutput, SCStreamDelegat
         self.stream = stream
     }
 
-    func stop() {
+    func stop() async {
         guard let stream else { return }
         self.stream = nil
-        Task {
-            try? await stream.stopCapture()
+        try? await stream.stopCapture()
+        sampleHandlerQueue.sync {
+            let tail = downsampler.finish()
+            if !tail.isEmpty { onSamples?(tail) }
         }
     }
 

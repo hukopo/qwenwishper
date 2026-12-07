@@ -93,7 +93,7 @@ protocol LiveTranslating: Sendable {
         configuration: LiveTranslationConfiguration,
         onAudioLevel: @escaping @Sendable (Float) -> Void,
         onTextModelProgress: @escaping @Sendable (ModelAvailability.State) -> Void,
-        onUpdate: @escaping @Sendable (LiveTranslationUpdate) -> Void
+        onUpdate: @escaping @MainActor @Sendable (LiveTranslationUpdate) -> Void
     ) async throws
 
     func stop() async

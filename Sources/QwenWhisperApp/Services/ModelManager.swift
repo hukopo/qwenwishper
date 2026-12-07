@@ -160,6 +160,13 @@ actor ModelManager: ModelRuntimeManaging {
         }
 
         let startedAt = ContinuousClock.now
+        let samples = try AudioProcessor.loadAudioAsFloatArray(fromPath: audioURL.path)
+        let chunker = VADAudioChunker(windowPadding: 0, vad: whisperKit.value.voiceActivityDetector)
+        let chunks = try await chunker.chunkAll(
+            audioArray: samples,
+            maxChunkLength: whisperKit.value.featureExtractor.windowSamples ?? Constants.defaultWindowSamples,
+            decodeOptions: nil
+        )
         let primaryOptions = DecodingOptions(
             task: .transcribe,
             language: "ru",
@@ -168,16 +175,15 @@ actor ModelManager: ModelRuntimeManaging {
             usePrefillPrompt: true,
             withoutTimestamps: true,
             wordTimestamps: false,
+            windowClipTime: 0,
             noSpeechThreshold: 0.6,
-            concurrentWorkerCount: 4,
-            // Without VAD chunking WhisperKit decodes only the first 30s window.
-            chunkingStrategy: .vad
+            concurrentWorkerCount: 4
         )
 
         DiagnosticTrace.write("Starting Whisper transcription for \(audioURL.lastPathComponent).")
         let primaryText = try await transcribeText(
             whisperKit: whisperKit.value,
-            audioURL: audioURL,
+            chunks: chunks,
             options: primaryOptions,
             label: "primary"
         )
@@ -193,16 +199,16 @@ actor ModelManager: ModelRuntimeManaging {
                 detectLanguage: false,
                 withoutTimestamps: true,
                 wordTimestamps: false,
+                windowClipTime: 0,
                 compressionRatioThreshold: nil,
                 logProbThreshold: nil,
                 firstTokenLogProbThreshold: nil,
                 noSpeechThreshold: nil,
-                concurrentWorkerCount: 4,
-                chunkingStrategy: .vad
+                concurrentWorkerCount: 4
             )
             fallbackText = try await transcribeText(
                 whisperKit: whisperKit.value,
-                audioURL: audioURL,
+                chunks: chunks,
                 options: relaxedOptions,
                 label: "relaxed-ru"
             )
@@ -221,16 +227,16 @@ actor ModelManager: ModelRuntimeManaging {
                 detectLanguage: true,
                 withoutTimestamps: true,
                 wordTimestamps: false,
+                windowClipTime: 0,
                 compressionRatioThreshold: nil,
                 logProbThreshold: nil,
                 firstTokenLogProbThreshold: nil,
                 noSpeechThreshold: nil,
-                concurrentWorkerCount: 4,
-                chunkingStrategy: .vad
+                concurrentWorkerCount: 4
             )
             finalText = try await transcribeText(
                 whisperKit: whisperKit.value,
-                audioURL: audioURL,
+                chunks: chunks,
                 options: detectOptions,
                 label: "detect-language"
             )
@@ -422,7 +428,7 @@ actor ModelManager: ModelRuntimeManaging {
 
     nonisolated private func transcribeText(
         whisperKit: WhisperKit,
-        audioURL: URL,
+        chunks: [AudioChunk],
         options: DecodingOptions,
         label: String
     ) async throws -> String {
@@ -430,7 +436,12 @@ actor ModelManager: ModelRuntimeManaging {
             "Whisper attempt \(label) started. language=\(options.language ?? "auto") usePrefill=\(options.usePrefillPrompt) detectLanguage=\(options.detectLanguage) noSpeechThreshold=\(options.noSpeechThreshold.map(String.init(describing:)) ?? "nil")"
         )
 
-        let results = try await whisperKit.transcribe(audioPath: audioURL.path, decodeOptions: options)
+        let decodedChunks = await whisperKit.transcribeWithOptions(
+            audioArrays: chunks.map(\.audioSamples),
+            decodeOptionsArray: Array(repeating: options, count: chunks.count)
+        )
+        // Surface a failed window instead of quietly returning a transcript with missing audio.
+        let results = try decodedChunks.flatMap { try $0.get() }
         let merged = TranscriptionUtilities.mergeTranscriptionResults(results)
         let text = merged.text.collapsingWhitespace()
         let segmentCount = results.reduce(into: 0) { $0 += $1.segments.count }

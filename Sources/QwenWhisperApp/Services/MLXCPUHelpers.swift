@@ -24,28 +24,31 @@ func rewriteText(
     let resolvedSystemPrompt = systemPromptOverride.isEmpty
         ? RewritePromptBuilder.systemPrompt(mode: mode, locale: locale)
         : systemPromptOverride
-    let input = UserInput(chat: [
-        .system(resolvedSystemPrompt),
-        .user(RewritePromptBuilder.userPrompt(for: inputText))
-    ])
-    log("MLXTextRewriter preparing model input. sourceLength=\(inputText.count)")
-
     seed(UInt64(Date.timeIntervalSinceReferenceDate * 1000))
-    let lmInput = try await modelContainer.prepare(input: input)
-    log("MLXTextRewriter model input prepared.")
-    let stream = try await modelContainer.generate(
-        input: lmInput,
-        parameters: GenerateParameters(maxTokens: 256, temperature: 0.2, topP: 0.95)
-    )
-    log("MLXTextRewriter generation stream opened.")
-
-    var output = ""
-    for await generation in stream {
-        output += generation.chunk ?? ""
+    let blocks = TranscriptBlocks.split(inputText[...])
+    log("MLXTextRewriter preparing \(blocks.count) block(s). sourceLength=\(inputText.count)")
+    var rewritten = ""
+    var previousBlock: Substring?
+    for block in blocks {
+        let source = block.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !source.isEmpty else { continue }
+        let input = UserInput(
+            chat: [.system(resolvedSystemPrompt), .user(RewritePromptBuilder.userPrompt(for: source))],
+            additionalContext: ["enable_thinking": false]
+        )
+        let lmInput = try await modelContainer.prepare(input: input)
+        let stream = try await modelContainer.generate(
+            input: lmInput,
+            parameters: GenerateParameters(maxTokens: outputTokenLimit(source), temperature: 0.2, topP: 0.95)
+        )
+        let text = try await completeModelText(stream, failure: AppFailure.rewriteFailed)
+        if let previousBlock, previousBlock.last?.isWhitespace == true || block.first?.isWhitespace == true {
+            rewritten += "\n\n"
+        }
+        rewritten += text
+        previousBlock = block
     }
-    log("MLXTextRewriter generation finished. rawLength=\(output.count)")
 
-    let rewritten = RewritePromptBuilder.sanitizeModelOutput(output)
     guard !rewritten.isEmpty else {
         throw AppFailure.rewriteFailed("The language model returned an empty response.")
     }
@@ -80,25 +83,38 @@ func translateText(
     log("MLXTextTranslator preparing model input. sourceLength=\(inputText.count)")
 
     let lmInput = try await modelContainer.prepare(input: input)
-    let maxTokens = max(96, min(512, inputText.count * 2))
     let stream = try await modelContainer.generate(
         input: lmInput,
-        parameters: GenerateParameters(maxTokens: maxTokens, temperature: 0)
+        parameters: GenerateParameters(maxTokens: outputTokenLimit(inputText), temperature: 0)
     )
 
-    var output = ""
-    for await generation in stream {
-        output += generation.chunk ?? ""
-    }
-
-    let translated = RewritePromptBuilder.sanitizeModelOutput(output)
-    guard !translated.isEmpty else {
-        throw AppFailure.translationFailed("The translation model returned an empty response.")
-    }
-
+    let translated = try await completeModelText(stream, failure: AppFailure.translationFailed)
     return RewriteResultPayload(
         sourceText: inputText,
         rewrittenText: translated,
         latency: startedAt.duration(to: .now)
     )
+}
+
+private func outputTokenLimit(_ source: String) -> Int {
+    max(256, min(1_024, source.utf8.count))
+}
+
+private func completeModelText(
+    _ stream: AsyncStream<Generation>,
+    failure: (String) -> AppFailure
+) async throws -> String {
+    var output = ""
+    var endedNormally = false
+    for await generation in stream {
+        output += generation.chunk ?? ""
+        if case .stop? = generation.info?.stopReason { endedNormally = true }
+    }
+    try Task.checkCancellation()
+    guard endedNormally else {
+        throw failure("The language model stopped before completing its response.")
+    }
+    let text = RewritePromptBuilder.sanitizeModelOutput(output)
+    guard !text.isEmpty else { throw failure("The language model returned an empty response.") }
+    return text
 }

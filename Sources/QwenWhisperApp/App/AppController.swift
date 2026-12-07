@@ -27,6 +27,7 @@ final class AppController: ObservableObject {
     @Published var modelAvailability = ModelAvailability()
     @Published private(set) var isManagingSpeechModel = false
     @Published private var isStartingLiveTranslation = false
+    @Published private var isStoppingLiveTranslation = false
     @Published var diagnostics: [DiagnosticsEntry] = []
     @Published var microphoneAuthorized = false
     @Published var screenCaptureAuthorized = false
@@ -88,7 +89,7 @@ final class AppController: ObservableObject {
         )
     }
     var canToggleRecording: Bool { canManageSpeechModels || isRecording }
-    var canToggleLiveTranslation: Bool { canManageSpeechModels || isRealtimeActive }
+    var canToggleLiveTranslation: Bool { !isStoppingLiveTranslation && (canManageSpeechModels || isRealtimeActive) }
     var canManageSpeechModels: Bool {
         !isProcessing && !isRecording && !isRealtimeActive && !isStartingLiveTranslation && !isManagingSpeechModel
     }
@@ -482,15 +483,17 @@ final class AppController: ObservableObject {
         status = .recording
         isRecording = true
         dictationPreviewTask = Task { [weak self, speechRecognizer] in
-            do {
-                try await audio.run(recognizer: speechRecognizer) { [weak self] text in
+            try? await audio.run(
+                recognizer: speechRecognizer,
+                onDecodeError: { [weak self] message in
                     guard let self, self.dictationAudio === audio else { return }
-                    self.liveDictationText = text
+                    self.dictationPreviewUnavailable = true
+                    self.record("Live dictation preview failed: \(message)", level: .warning)
                 }
-            } catch {
+            ) { [weak self] text in
                 guard let self, self.dictationAudio === audio else { return }
-                self.dictationPreviewUnavailable = true
-                self.record("Live dictation preview failed: \(error.localizedDescription)", level: .warning)
+                self.dictationPreviewUnavailable = false
+                self.liveDictationText = text
             }
         }
 
@@ -546,17 +549,14 @@ final class AppController: ObservableObject {
                     }
                 },
                 onUpdate: { [weak self] update in
-                    Task { @MainActor in
-                        guard let self, self.liveSessionID == sessionID else { return }
-                        self.liveTranslationSnapshot = .init(
-                            configuration: configuration,
-                            transcriptText: update.transcriptText,
-                            translatedText: update.translatedText,
-                            finishedAt: Date()
-                        )
-
-                        self.status = .liveTranslating
-                    }
+                    guard let self, self.liveSessionID == sessionID else { return }
+                    self.liveTranslationSnapshot = .init(
+                        configuration: configuration,
+                        transcriptText: update.transcriptText,
+                        translatedText: update.translatedText,
+                        finishedAt: Date()
+                    )
+                    self.status = .liveTranslating
                 }
             )
         } catch {
@@ -574,11 +574,13 @@ final class AppController: ObservableObject {
     }
 
     private func stopLiveTranslation() async {
-        guard isRealtimeActive else { return }
+        guard isRealtimeActive, !isStoppingLiveTranslation else { return }
+        isStoppingLiveTranslation = true
+        await liveTranslator.stop()
+        isStoppingLiveTranslation = false
         isRealtimeActive = false
         liveSessionID = nil
         liveTextModelStatus = nil
-        await liveTranslator.stop()
         audioLevel = -160
         if case .error = status {
             // Preserve current error state.

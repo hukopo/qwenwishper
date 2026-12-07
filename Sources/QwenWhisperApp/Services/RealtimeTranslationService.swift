@@ -2,27 +2,38 @@ import Foundation
 import MLXLMCommon
 @preconcurrency import WhisperBridge
 
-private actor LiveAudioSampleStore {
+private final class LiveAudioSampleStore: @unchecked Sendable {
+    private let lock = NSLock()
     private var samples: [Float] = []
+    private var finished = false
 
     func append(_ newSamples: [Float]) {
-        samples.append(contentsOf: newSamples)
+        lock.withLock {
+            guard !finished else { return }
+            samples.append(contentsOf: newSamples)
+        }
     }
 
-    func snapshot() -> [Float] {
-        samples
+    func snapshot() -> (samples: [Float], finished: Bool) {
+        lock.withLock { (samples, finished) }
+    }
+
+    func finish() {
+        lock.withLock { finished = true }
     }
 
     func trim(confirmedSeconds: Double, overlapSeconds: Double) -> Int {
         let trimmedSeconds = max(0, confirmedSeconds - overlapSeconds)
-        let trimmedSampleCount = min(samples.count, Int(trimmedSeconds * LiveAudioCaptureSupport.targetSampleRate))
-        guard trimmedSampleCount > 0 else { return 0 }
-        samples.removeFirst(trimmedSampleCount)
-        return trimmedSampleCount
+        return discardPrefix(Int(trimmedSeconds * LiveAudioCaptureSupport.targetSampleRate))
     }
 
-    func discardPrefix(_ count: Int) {
-        samples.removeFirst(min(count, samples.count))
+    @discardableResult
+    func discardPrefix(_ count: Int) -> Int {
+        lock.withLock {
+            let discarded = min(count, samples.count)
+            samples.removeFirst(discarded)
+            return discarded
+        }
     }
 }
 
@@ -32,6 +43,7 @@ actor RealtimeTranslationService: LiveTranslating {
     private let systemAudioCapture = SystemAudioCaptureService()
 
     private var loopTask: Task<Void, Never>?
+    private var sampleStore: LiveAudioSampleStore?
     private var activeSource: AudioInputSource?
     private var isStarting = false
     private var captureGeneration = 0
@@ -44,7 +56,7 @@ actor RealtimeTranslationService: LiveTranslating {
         configuration: LiveTranslationConfiguration,
         onAudioLevel: @escaping @Sendable (Float) -> Void,
         onTextModelProgress: @escaping @Sendable (ModelAvailability.State) -> Void,
-        onUpdate: @escaping @Sendable (LiveTranslationUpdate) -> Void
+        onUpdate: @escaping @MainActor @Sendable (LiveTranslationUpdate) -> Void
     ) async throws {
         guard loopTask == nil, !isStarting else {
             throw AppFailure.alreadyBusy
@@ -74,20 +86,21 @@ actor RealtimeTranslationService: LiveTranslating {
 
         guard captureGeneration == generation else { throw CancellationError() }
         let sampleStore = LiveAudioSampleStore()
+        self.sampleStore = sampleStore
         activeSource = configuration.source
 
         do {
             switch configuration.source {
             case .microphone:
-                microphoneCapture.onSamples = { samples in Task { await sampleStore.append(samples) } }
+                microphoneCapture.onSamples = { sampleStore.append($0) }
                 microphoneCapture.onAudioLevel = onAudioLevel
                 try microphoneCapture.start()
             case .systemAudio:
-                systemAudioCapture.onSamples = { samples in Task { await sampleStore.append(samples) } }
+                systemAudioCapture.onSamples = { sampleStore.append($0) }
                 systemAudioCapture.onAudioLevel = onAudioLevel
                 try await systemAudioCapture.start()
                 if captureGeneration != generation {
-                    systemAudioCapture.stop()
+                    await systemAudioCapture.stop()
                     throw CancellationError()
                 }
             }
@@ -99,21 +112,20 @@ actor RealtimeTranslationService: LiveTranslating {
         loopTask = Task { [weak self] in
             await self?.runLoop(
                 configuration: configuration, sampleStore: sampleStore,
-                whisper: whisper, gigaAM: gigaAM, qwenContainer: qwen, onUpdate: onUpdate
+                whisper: whisper, gigaAM: gigaAM, qwenContainer: qwen,
+                onTextModelProgress: onTextModelProgress, onUpdate: onUpdate
             )
         }
     }
 
     func stop() async {
         captureGeneration += 1
-        loopTask?.cancel()
-        loopTask = nil
 
         switch activeSource {
         case .microphone:
             microphoneCapture.stop()
         case .systemAudio:
-            systemAudioCapture.stop()
+            await systemAudioCapture.stop()
         case nil:
             break
         }
@@ -123,6 +135,10 @@ actor RealtimeTranslationService: LiveTranslating {
         systemAudioCapture.onSamples = nil
         systemAudioCapture.onAudioLevel = nil
         activeSource = nil
+        sampleStore?.finish()
+        await loopTask?.value
+        loopTask = nil
+        sampleStore = nil
     }
 
     private func runLoop(
@@ -131,7 +147,8 @@ actor RealtimeTranslationService: LiveTranslating {
         whisper: WhisperRuntimeBox?,
         gigaAM: GigaAMRecognizer?,
         qwenContainer: ModelContainer?,
-        onUpdate: @escaping @Sendable (LiveTranslationUpdate) -> Void
+        onTextModelProgress: @Sendable (ModelAvailability.State) -> Void,
+        onUpdate: @MainActor @Sendable (LiveTranslationUpdate) -> Void
     ) async {
         guard whisper != nil || gigaAM != nil else {
             DiagnosticTrace.write("RealtimeTranslationService missing prepared speech recognizer.")
@@ -141,47 +158,75 @@ actor RealtimeTranslationService: LiveTranslating {
         var lastBufferSize = 0
         var lastConfirmedSegmentEndSeconds: Float = 0
         var confirmedText = ""
-        var lastPublishedTranscript = ""
+        var translation = LiveTranscriptTranslation()
         var latestTranslatedText = ""
+        var lastUpdate: LiveTranslationUpdate?
+        var translationFailed = false
 
         while !Task.isCancelled {
+            let (currentBuffer, finished) = sampleStore.snapshot()
             do {
-                let currentBuffer = await sampleStore.snapshot()
                 let nextBufferSize = currentBuffer.count - lastBufferSize
                 let nextBufferSeconds = Double(nextBufferSize) / LiveAudioCaptureSupport.targetSampleRate
 
-                guard nextBufferSeconds >= configuration.updateInterval.secondsValue else {
+                if finished && nextBufferSize <= 0 {
+                    if var lastUpdate {
+                        lastUpdate.isFinal = true
+                        await onUpdate(lastUpdate)
+                    }
+                    return
+                }
+                guard finished || nextBufferSeconds >= configuration.updateInterval.secondsValue else {
                     try await Task.sleep(for: .milliseconds(120))
                     continue
                 }
 
                 lastBufferSize = currentBuffer.count
 
+                var offset = 0
+                let windowFrames = LiveAudioCaptureSupport.transcriptionWindowFrames
+                while currentBuffer.count - offset >= windowFrames {
+                    try Task.checkCancellation()
+                    let length = currentBuffer.withUnsafeBufferPointer {
+                        LiveAudioCaptureSupport.quietChunkBoundary(in: .init(rebasing: $0[offset...]), limit: windowFrames)
+                    }
+                    let end = offset + length
+                    let window = Array(currentBuffer[offset..<end])
+                    var text = ""
+                    if let gigaAM {
+                        text = try gigaAM.decode(window)
+                    } else if let whisper {
+                        let result = try await transcribeCurrentBuffer(
+                            whisper: whisper,
+                            samples: window,
+                            targetLanguage: configuration.targetLanguage,
+                            lastConfirmedSegmentEndSeconds: lastConfirmedSegmentEndSeconds
+                        )
+                        text = result.segments
+                            .filter { $0.end > lastConfirmedSegmentEndSeconds }
+                            .map(\.text).joined(separator: " ").collapsingWhitespace()
+                    }
+                    if !text.isEmpty {
+                        if !confirmedText.isEmpty { confirmedText += " " }
+                        confirmedText += text
+                    }
+                    sampleStore.discardPrefix(length)
+                    lastBufferSize -= length
+                    lastConfirmedSegmentEndSeconds = 0
+                    offset = end
+                }
+
+                let remainingAudio = Array(currentBuffer[offset...])
                 let transcriptText: String
-                if let gigaAM {
-                    var offset = 0
-                    var parts = [confirmedText]
-                    while currentBuffer.count - offset >= GigaAMRecognizer.chunkSize {
-                        try Task.checkCancellation()
-                        let length = currentBuffer.withUnsafeBufferPointer {
-                            LiveAudioCaptureSupport.quietChunkBoundary(in: .init(rebasing: $0[offset...]), limit: GigaAMRecognizer.chunkSize)
-                        }
-                        let end = offset + length
-                        let text = try gigaAM.decode(Array(currentBuffer[offset..<end]))
-                        parts.append(text)
-                        offset = end
-                    }
-                    if offset > 0 {
-                        confirmedText = parts.joined(separator: " ").collapsingWhitespace()
-                        await sampleStore.discardPrefix(offset)
-                        lastBufferSize -= offset
-                    }
-                    let draft = try gigaAM.decode(Array(currentBuffer[offset...]))
+                if remainingAudio.isEmpty {
+                    transcriptText = confirmedText
+                } else if let gigaAM {
+                    let draft = try gigaAM.decode(remainingAudio)
                     transcriptText = "\(confirmedText) \(draft)".collapsingWhitespace()
                 } else if let whisper {
                     let transcription = try await transcribeCurrentBuffer(
                         whisper: whisper,
-                        samples: currentBuffer,
+                        samples: remainingAudio,
                         targetLanguage: configuration.targetLanguage,
                         lastConfirmedSegmentEndSeconds: lastConfirmedSegmentEndSeconds
                     )
@@ -190,37 +235,13 @@ actor RealtimeTranslationService: LiveTranslating {
                         currentConfirmedText: confirmedText,
                         currentConfirmedSeconds: lastConfirmedSegmentEndSeconds
                     )
+                    let decodedSeconds = Float(remainingAudio.count) / Float(LiveAudioCaptureSupport.targetSampleRate)
+                    lastConfirmedSegmentEndSeconds = min(lastConfirmedSegmentEndSeconds, decodedSeconds)
                 } else {
                     return
                 }
 
-                guard !transcriptText.isEmpty else {
-                    try await Task.sleep(for: .milliseconds(120))
-                    continue
-                }
-
-                if configuration.usesWhisperNativeTranslation {
-                    latestTranslatedText = transcriptText
-                } else if transcriptText != lastPublishedTranscript, let qwenContainer {
-                    let translation = try await translateText(
-                        modelContainer: qwenContainer,
-                        inputText: transcriptText,
-                        targetLanguage: configuration.targetLanguage
-                    ) { message in
-                        DiagnosticTrace.write(message)
-                    }
-                    latestTranslatedText = translation.rewrittenText
-                }
-
-                lastPublishedTranscript = transcriptText
-                try Task.checkCancellation()
-                onUpdate(.init(
-                    transcriptText: transcriptText,
-                    translatedText: latestTranslatedText.isEmpty ? transcriptText : latestTranslatedText,
-                    isFinal: false
-                ))
-
-                let trimmedSampleCount = await sampleStore.trim(
+                let trimmedSampleCount = sampleStore.trim(
                     confirmedSeconds: Double(lastConfirmedSegmentEndSeconds),
                     overlapSeconds: 1
                 )
@@ -229,8 +250,50 @@ actor RealtimeTranslationService: LiveTranslating {
                     lastBufferSize = max(0, lastBufferSize - trimmedSampleCount)
                     lastConfirmedSegmentEndSeconds = max(0, lastConfirmedSegmentEndSeconds - trimmedSeconds)
                 }
+
+                guard !transcriptText.isEmpty else {
+                    if finished { return }
+                    try await Task.sleep(for: .milliseconds(120))
+                    continue
+                }
+
+                if configuration.usesWhisperNativeTranslation {
+                    latestTranslatedText = transcriptText
+                } else if let qwenContainer {
+                    do {
+                        latestTranslatedText = try await translation.update(confirmedText: confirmedText, transcript: transcriptText) { source in
+                            let result = try await translateText(
+                                modelContainer: qwenContainer,
+                                inputText: source,
+                                targetLanguage: configuration.targetLanguage
+                            ) { message in
+                                DiagnosticTrace.write(message)
+                            }
+                            return result.rewrittenText
+                        }
+                        if translationFailed { onTextModelProgress(.ready) }
+                        translationFailed = false
+                    } catch {
+                        try Task.checkCancellation()
+                        DiagnosticTrace.write("Live text translation failed: \(error.localizedDescription)")
+                        onTextModelProgress(.failed(error.localizedDescription))
+                        translationFailed = true
+                    }
+                }
+
+                try Task.checkCancellation()
+                let update = LiveTranslationUpdate(
+                    transcriptText: transcriptText,
+                    translatedText: latestTranslatedText,
+                    isFinal: finished
+                )
+                lastUpdate = update
+                await onUpdate(update)
+                if finished { return }
             } catch {
                 DiagnosticTrace.write("Realtime translation loop error: \(error.localizedDescription)")
+                if finished { return }
+                lastBufferSize = 0
                 try? await Task.sleep(for: .milliseconds(250))
             }
         }
@@ -251,6 +314,7 @@ actor RealtimeTranslationService: LiveTranslating {
             detectLanguage: true,
             withoutTimestamps: true,
             wordTimestamps: true,
+            windowClipTime: 0,
             concurrentWorkerCount: 4
         )
         options.clipTimestamps = [lastConfirmedSegmentEndSeconds]

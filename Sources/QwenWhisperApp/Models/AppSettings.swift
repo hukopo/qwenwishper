@@ -61,12 +61,16 @@ struct HotkeyDescriptor: Codable, Equatable, Sendable {
 }
 
 struct AppSettings: Codable, Equatable, Sendable {
+    static let recordingSecondsRange = 5...3_600
+    private static let defaultRecordingSeconds = 900
+    private static let legacyDefaultRecordingSeconds = 120
+
     static let defaults = AppSettings(
         hotkey: HotkeyDescriptor.Preset.commandShiftSpace.descriptor,
         launchAtLogin: false,
         didPromptLaunchAtLogin: false,
         pasteDelayMs: 120,
-        maxRecordingSeconds: 120,
+        maxRecordingSeconds: defaultRecordingSeconds,
         liveAudioSource: .microphone,
         liveTranslationTargetLanguage: .english,
         liveTranslationIntervalMs: 1_200,
@@ -138,7 +142,11 @@ struct AppSettings: Codable, Equatable, Sendable {
         launchAtLogin = try container.decode(Bool.self, forKey: .launchAtLogin)
         didPromptLaunchAtLogin = try container.decode(Bool.self, forKey: .didPromptLaunchAtLogin)
         pasteDelayMs = try container.decode(Int.self, forKey: .pasteDelayMs)
-        maxRecordingSeconds = try container.decode(Int.self, forKey: .maxRecordingSeconds)
+        let storedRecordingSeconds = try container.decode(Int.self, forKey: .maxRecordingSeconds)
+        let recordingLimitVersion = try container.decodeIfPresent(Int.self, forKey: .recordingLimitVersion) ?? 0
+        maxRecordingSeconds = recordingLimitVersion == 0 && storedRecordingSeconds == Self.legacyDefaultRecordingSeconds
+            ? Self.defaultRecordingSeconds
+            : storedRecordingSeconds
         liveAudioSource = (try? container.decode(AudioInputSource.self, forKey: .liveAudioSource)) ?? .microphone
         liveTranslationTargetLanguage = (try? container.decode(
             TranslationTargetLanguage.self,
@@ -172,7 +180,7 @@ struct AppSettings: Codable, Equatable, Sendable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case hotkey, launchAtLogin, didPromptLaunchAtLogin, pasteDelayMs, maxRecordingSeconds
+        case hotkey, launchAtLogin, didPromptLaunchAtLogin, pasteDelayMs, maxRecordingSeconds, recordingLimitVersion
         case liveAudioSource, liveTranslationTargetLanguage, liveTranslationIntervalMs
         case whisperModelID, qwenModelID, qwenEnabled, loggingEnabled
         case promptPresets, selectedPresetID
@@ -186,6 +194,7 @@ struct AppSettings: Codable, Equatable, Sendable {
         try container.encode(didPromptLaunchAtLogin, forKey: .didPromptLaunchAtLogin)
         try container.encode(pasteDelayMs, forKey: .pasteDelayMs)
         try container.encode(maxRecordingSeconds, forKey: .maxRecordingSeconds)
+        try container.encode(1, forKey: .recordingLimitVersion)
         try container.encode(liveAudioSource, forKey: .liveAudioSource)
         try container.encode(liveTranslationTargetLanguage, forKey: .liveTranslationTargetLanguage)
         try container.encode(liveTranslationIntervalMs, forKey: .liveTranslationIntervalMs)

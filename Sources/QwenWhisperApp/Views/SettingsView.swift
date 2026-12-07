@@ -75,12 +75,12 @@ private struct GeneralTab: View {
             )
 
             Stepper(
-                "Max recording: \(controller.settings.maxRecordingSeconds) s",
+                "Max recording: \(Duration.seconds(controller.settings.maxRecordingSeconds).formatted(.units(allowed: [.minutes, .seconds], width: .abbreviated)))",
                 value: Binding(
                     get: { controller.settings.maxRecordingSeconds },
                     set: { controller.settings.maxRecordingSeconds = $0; controller.saveSettings() }
                 ),
-                in: 5...600,
+                in: AppSettings.recordingSecondsRange,
                 step: 5
             )
 

@@ -18,12 +18,14 @@ final class DictationPreviewBuffer: @unchecked Sendable {
 
     func run(
         recognizer: any SpeechRecognizer,
+        onDecodeError: @MainActor @Sendable (String) -> Void = { _ in },
         publish: @MainActor @Sendable (String) -> Void
     ) async throws {
         var lastFrame = 0
         var committedText = ""
         var activeDraft = ""
         var publishedText = ""
+        var decodeFailed = false
 
         while !Task.isCancelled {
             guard let update = nextWindow(since: lastFrame) else {
@@ -31,19 +33,26 @@ final class DictationPreviewBuffer: @unchecked Sendable {
                 continue
             }
             lastFrame = update.position
-            let text = if LiveAudioCaptureSupport.audioLevel(for: update.samples) > -58 {
-                try await recognizer.transcribePreview(samples: update.samples).collapsingWhitespace()
-            } else {
-                ""
+            var text = ""
+            if LiveAudioCaptureSupport.audioLevel(for: update.samples) > -58 {
+                do {
+                    text = try await recognizer.transcribePreview(samples: update.samples).collapsingWhitespace()
+                } catch {
+                    try Task.checkCancellation()
+                    if !decodeFailed { await onDecodeError(error.localizedDescription) }
+                    decodeFailed = true
+                }
             }
             try Task.checkCancellation()
+            let recovered = decodeFailed && !text.isEmpty
+            if recovered { decodeFailed = false }
             if !text.isEmpty { activeDraft = text }
             let draft = "\(committedText) \(activeDraft)".trimmingCharacters(in: .whitespacesAndNewlines)
             if update.isCommitted {
                 committedText = draft
                 activeDraft = ""
             }
-            if draft != publishedText {
+            if draft != publishedText || recovered {
                 publishedText = draft
                 await publish(draft)
             }

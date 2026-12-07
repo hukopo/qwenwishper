@@ -35,6 +35,53 @@ func streamingAudioBuffersFormOneCompleteRecording() throws {
 }
 
 @Test
+func liveDictationKeepsUpdatingAfterTenMinutesAndARecoverableDecodeError() async throws {
+    let preview = DictationPreviewBuffer()
+    let window = Int(12 * LiveAudioCaptureSupport.targetSampleRate)
+    for index in 1...50 {
+        preview.append(Array(repeating: Float(index) / 100, count: window))
+    }
+    preview.append(Array(repeating: 0.51, count: Int(LiveAudioCaptureSupport.targetSampleRate)))
+
+    let (updates, continuation) = AsyncStream.makeStream(of: String.self)
+    let task = Task {
+        defer { continuation.finish() }
+        try await preview.run(recognizer: PreviewWindowRecognizer()) { text in
+            continuation.yield(text)
+        }
+    }
+    let timeout = Task {
+        try await Task.sleep(for: .seconds(8))
+        continuation.finish()
+    }
+    defer {
+        task.cancel()
+        timeout.cancel()
+    }
+
+    var lastUpdate = ""
+    for await text in updates {
+        lastUpdate = text
+        if text.hasSuffix("окно-51") { break }
+    }
+
+    let expected = (1...51).filter { $0 != 15 }.map { "окно-\($0)" }.joined(separator: " ")
+    #expect(lastUpdate == expected)
+}
+
+private struct PreviewWindowRecognizer: SpeechRecognizer {
+    func transcribePreview(samples: [Float]) async throws -> String {
+        let index = Int(((samples.first ?? 0) * 100).rounded())
+        if index == 15 { throw AppFailure.transcriptionFailed("Temporary preview failure.") }
+        return "окно-\(index)"
+    }
+
+    func transcribe(audioURL: URL) async throws -> TranscriptionResultPayload {
+        throw AppFailure.transcriptionFailed("File decoding is unused by this preview test.")
+    }
+}
+
+@Test
 func gigaAMDownloadReviewListsTheExactTransferSize() async throws {
     let plan = try await ModelDownloadPlan.review(.speech(GigaAMModel.v4.rawValue))
     #expect(plan.totalBytes == 487_692_748)
@@ -141,6 +188,55 @@ func settingsStoreReturnsDefaultsWhenEmpty() {
     let store = SettingsStore(defaults: defaults)
 
     #expect(store.load() == .defaults)
+    #expect(store.load().maxRecordingSeconds == 900)
+}
+
+@Test(arguments: [120, 180, 600])
+func legacyRecordingLimitMigratesOnlyTheOldDefault(_ seconds: Int) throws {
+    var settings = AppSettings.defaults
+    settings.maxRecordingSeconds = seconds
+    let encoded = try JSONEncoder().encode(settings)
+    var legacy = try #require(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+    legacy.removeValue(forKey: "recordingLimitVersion")
+    let migrated = try JSONDecoder().decode(AppSettings.self, from: JSONSerialization.data(withJSONObject: legacy))
+
+    #expect(migrated.maxRecordingSeconds == (seconds == 120 ? 900 : seconds))
+    #expect(try JSONDecoder().decode(AppSettings.self, from: encoded).maxRecordingSeconds == seconds)
+}
+
+@Test
+func transcriptBlocksPreserveEveryCharacterOfLongSpeech() {
+    let sentence = "Первая фраза остаётся целой. "
+    let longWord = String(repeating: "ж", count: 1_500)
+    let source = String(repeating: sentence, count: 110) + longWord + "\nКонец диктовки 👩🏽‍💻."
+    let blocks = TranscriptBlocks.split(source[...])
+
+    #expect(blocks.joined() == source)
+    #expect(blocks.allSatisfy { !$0.isEmpty && $0.count <= TranscriptBlocks.maxCharacters })
+    #expect(blocks.first?.trimmingCharacters(in: .whitespacesAndNewlines).hasSuffix(".") == true)
+}
+
+@Test
+func liveTranslationKeepsEarlierTextWithoutTranslatingItAgain() async throws {
+    let sentence = "Говорю дальше и сохраняю предыдущие фразы. "
+    var translation = LiveTranscriptTranslation()
+    var confirmed = ""
+    var translatedSources: [String] = []
+    var previous = ""
+
+    for minute in 1...10 {
+        confirmed += String(repeating: sentence, count: 24)
+        let tail = "Контрольная метка минуты \(minute)."
+        let result = try await translation.update(confirmedText: confirmed, transcript: confirmed + tail) {
+            translatedSources.append($0)
+            return $0
+        }
+        #expect(result.hasSuffix(tail))
+        #expect(result.hasPrefix(previous))
+        previous = confirmed.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+    #expect(translatedSources.allSatisfy { $0.count <= TranscriptBlocks.maxCharacters })
+    #expect(translatedSources.reduce(0) { $0 + $1.count } < confirmed.count * 3)
 }
 
 @Test
@@ -236,6 +332,7 @@ func appControllerCompletesThePipelineWithInjectedServices() async throws {
 
     await controller.toggleRecording()
     #expect(controller.isRecordingActive)
+    #expect(audio.requestedMaxDuration == .seconds(900))
     controller.refreshPermissions(promptForAccessibility: false)
     audio.onSamples?(Array(repeating: 0.1, count: 12_000))
     let deadline = ContinuousClock.now + .seconds(2)
@@ -377,6 +474,7 @@ private final class MockAudioCaptureService: AudioCapturing {
     private let durationSecondsValue: TimeInterval
     private(set) var startCalls = 0
     private(set) var stopCalls = 0
+    private(set) var requestedMaxDuration: Duration?
 
     init(durationSeconds: TimeInterval) {
         self.durationSecondsValue = durationSeconds
@@ -387,6 +485,7 @@ private final class MockAudioCaptureService: AudioCapturing {
     }
 
     func startRecording(maxDuration: Duration, onMaxDurationReached: @escaping @Sendable () -> Void) throws {
+        requestedMaxDuration = maxDuration
         startCalls += 1
     }
 
@@ -464,17 +563,19 @@ private actor MockModelRuntime: ModelRuntimeManaging {
 private actor MockLiveTranslator: LiveTranslating {
     private(set) var startCallCount = 0
     private(set) var stopCallCount = 0
+    private var publish: (@MainActor @Sendable (LiveTranslationUpdate) -> Void)?
 
     func start(
         configuration: LiveTranslationConfiguration,
         onAudioLevel: @escaping @Sendable (Float) -> Void,
         onTextModelProgress: @escaping @Sendable (ModelAvailability.State) -> Void,
-        onUpdate: @escaping @Sendable (LiveTranslationUpdate) -> Void
+        onUpdate: @escaping @MainActor @Sendable (LiveTranslationUpdate) -> Void
     ) async throws {
         startCallCount += 1
+        publish = onUpdate
         onAudioLevel(-24)
         if !configuration.usesWhisperNativeTranslation { onTextModelProgress(.ready) }
-        onUpdate(.init(
+        await onUpdate(.init(
             transcriptText: "hello world",
             translatedText: configuration.usesWhisperNativeTranslation ? "hello world" : "привет мир",
             isFinal: false
@@ -483,6 +584,8 @@ private actor MockLiveTranslator: LiveTranslating {
 
     func stop() async {
         stopCallCount += 1
+        await publish?(.init(transcriptText: "hello world and goodbye", translatedText: "привет, мир, и пока", isFinal: true))
+        publish = nil
     }
 }
 
@@ -531,5 +634,6 @@ func appControllerStartsAndStopsLiveTranslationWithInjectedService() async throw
 
     #expect(!controller.isLiveTranslationActive)
     #expect(controller.status == PipelineStatus.idle)
+    #expect(controller.liveTranslationSnapshot?.translatedText == "привет, мир, и пока")
     #expect(await liveTranslator.stopCallCount == 1)
 }
