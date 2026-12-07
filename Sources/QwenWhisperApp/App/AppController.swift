@@ -21,6 +21,8 @@ final class AppController: ObservableObject {
     @Published var settings: AppSettings
     @Published var status: PipelineStatus = .idle
     @Published var audioLevel: Float = -160
+    @Published private(set) var microphoneAvailable = true
+    @Published private(set) var microphoneHasNoSignal = false
     @Published private(set) var liveDictationText = ""
     @Published private(set) var dictationPreviewUnavailable = false
     @Published private(set) var recordingRecovery: RecordingRecovery?
@@ -64,6 +66,8 @@ final class AppController: ObservableObject {
     private var isRecording = false
     private var dictationAudio: DictationPreviewBuffer?
     private var dictationPreviewTask: Task<Void, Never>?
+    private var microphoneSignalTask: Task<Void, Never>?
+    private var lastAudibleMicrophoneInput: ContinuousClock.Instant?
     private var isRealtimeActive = false
     private var liveSessionID: UUID?
     private var liveArchive: TranscriptArchive?
@@ -72,6 +76,7 @@ final class AppController: ObservableObject {
     private let floatingPanel = FloatingStatusPanel()
 
     var isRecordingActive: Bool { status == .recording }
+    var canEditDictationPreview: Bool { !isRecording && !isStartingRecording }
     var isLiveTranslationActive: Bool { isRealtimeActive }
     var latestLiveTranslationText: String { liveTranslationSnapshot?.translatedText ?? "" }
     var canEditLiveTranslationSettings: Bool { !isStartingLiveTranslation && !isRealtimeActive }
@@ -163,6 +168,7 @@ final class AppController: ObservableObject {
         self.textInjector = dependencies.textInjector
         self.modelRuntime = dependencies.modelRuntime
         self.liveTranslator = dependencies.liveTranslator
+        microphoneAvailable = audioCaptureService.isMicrophoneAvailable
 
         wireServices()
     }
@@ -182,7 +188,8 @@ final class AppController: ObservableObject {
         promptForLaunchAtLoginIfNeeded()
         refreshStorageSnapshot()
         Task {
-            microphoneAuthorized = await permissionManager.ensureMicrophoneAccess()
+            refreshMicrophoneAvailability()
+            microphoneAuthorized = microphoneAvailable ? await permissionManager.ensureMicrophoneAccess() : false
             screenCaptureAuthorized = permissionManager.isScreenCaptureAuthorized()
             record("Microphone access: \(microphoneAuthorized).", level: .info)
             record("Screen capture access: \(screenCaptureAuthorized).", level: .info)
@@ -226,12 +233,18 @@ final class AppController: ObservableObject {
         Task {
             guard !isRecording, !isProcessing, !isRealtimeActive else { return }
             status = .checkingPermissions
-            microphoneAuthorized = await permissionManager.ensureMicrophoneAccess()
+            refreshMicrophoneAvailability()
+            microphoneAuthorized = microphoneAvailable ? await permissionManager.ensureMicrophoneAccess() : false
             screenCaptureAuthorized = promptForAccessibility ? await permissionManager.requestScreenCaptureAccess() : permissionManager.isScreenCaptureAuthorized()
             accessibilityAuthorized = permissionManager.isAccessibilityTrusted(prompt: promptForAccessibility)
             if status == .checkingPermissions { status = .idle }
             record("Permissions refreshed.", level: .info)
         }
+    }
+
+    func refreshMicrophoneAvailability() {
+        let available = audioCaptureService.isMicrophoneAvailable
+        if microphoneAvailable != available { microphoneAvailable = available }
     }
 
     func dismissError() {
@@ -463,6 +476,7 @@ final class AppController: ObservableObject {
 
     private func beginRecording() async throws {
         guard canManageSpeechModels else { return }
+        try requireMicrophone()
         recordingRecovery = nil
         dictationArchive = nil
         isStartingRecording = true
@@ -491,10 +505,12 @@ final class AppController: ObservableObject {
         accessibilityAuthorized = true
         liveDictationText = ""
         dictationPreviewUnavailable = false
+        audioLevel = -160
+        let previewEnabled = settings.liveDictationPreviewEnabled
         let audio = DictationPreviewBuffer()
-        audioCaptureService.onSamples = { audio.append($0) }
+        if previewEnabled { audioCaptureService.onSamples = { audio.append($0) } }
         audioCaptureService.onAudioLevel = { [weak self] level in
-            self?.audioLevel = level
+            self?.receiveAudioLevel(level)
         }
         do {
             try audioCaptureService.startRecording(
@@ -521,6 +537,9 @@ final class AppController: ObservableObject {
         dictationArchive = audioCaptureService.activeTranscriptArchive
         status = .recording
         isRecording = true
+        startMicrophoneSignalMonitoring()
+        record("Recording started.", level: .info)
+        guard previewEnabled else { return }
         dictationPreviewTask = Task { [weak self, speechRecognizer] in
             try? await audio.run(
                 recognizer: speechRecognizer,
@@ -540,17 +559,16 @@ final class AppController: ObservableObject {
                 }
             }
         }
-
-        record("Recording started.", level: .info)
     }
 
     private func startLiveTranslation() async throws {
         guard canManageSpeechModels else { return }
+        let configuration = liveTranslationConfiguration
+        if configuration.source == .microphone { try requireMicrophone() }
         recordingRecovery = nil
         liveArchive = nil
         isStartingLiveTranslation = true
         defer { isStartingLiveTranslation = false }
-        let configuration = liveTranslationConfiguration
         let sessionID = UUID()
         try await modelRuntime.ensureModelsAvailable(settings: settings, needsTextModel: configuration.needsTextModel)
 
@@ -585,7 +603,7 @@ final class AppController: ObservableObject {
                 onAudioLevel: { [weak self] level in
                     Task { @MainActor in
                         guard let self, self.liveSessionID == sessionID else { return }
-                        self.audioLevel = level
+                        self.receiveAudioLevel(level)
                     }
                 },
                 onTextModelProgress: { [weak self] state in
@@ -626,12 +644,14 @@ final class AppController: ObservableObject {
         }
         guard liveSessionID == sessionID, !isStoppingLiveTranslation else { return }
         if status == .loadingModels { status = .liveCapturing }
+        if configuration.source == .microphone { startMicrophoneSignalMonitoring() }
         record("Live translation started from \(configuration.source.title). \(configuration.translationDescription)", level: .info)
     }
 
     private func stopLiveTranslation(pasteOnStop: Bool) async throws {
         guard isRealtimeActive, !isStoppingLiveTranslation else { return }
         isStoppingLiveTranslation = true
+        stopMicrophoneSignalMonitoring()
         defer {
             isRealtimeActive = false
             liveSessionID = nil
@@ -725,6 +745,7 @@ final class AppController: ObservableObject {
         }
 
         isRecording = false
+        stopMicrophoneSignalMonitoring()
         isProcessing = true
         dictationAudio = nil
         let previewTask = dictationPreviewTask
@@ -973,7 +994,43 @@ final class AppController: ObservableObject {
         diagnostics = logger.entries
     }
 
+    private func requireMicrophone() throws {
+        refreshMicrophoneAvailability()
+        guard microphoneAvailable else { throw AppFailure.microphoneUnavailable }
+    }
+
+    private func startMicrophoneSignalMonitoring() {
+        stopMicrophoneSignalMonitoring()
+        lastAudibleMicrophoneInput = .now
+        microphoneSignalTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(250))
+                guard !Task.isCancelled, let self, let lastInput = self.lastAudibleMicrophoneInput else { return }
+                if !self.microphoneHasNoSignal, lastInput.duration(to: .now) >= .seconds(3) {
+                    self.microphoneHasNoSignal = true
+                }
+            }
+        }
+    }
+
+    private func stopMicrophoneSignalMonitoring() {
+        microphoneSignalTask?.cancel()
+        microphoneSignalTask = nil
+        lastAudibleMicrophoneInput = nil
+        if microphoneHasNoSignal { microphoneHasNoSignal = false }
+    }
+
+    private func receiveAudioLevel(_ level: Float) {
+        guard level.isFinite else { return }
+        audioLevel = level
+        if lastAudibleMicrophoneInput != nil, level > LiveAudioCaptureSupport.minimumAudibleLevel {
+            lastAudibleMicrophoneInput = .now
+            if microphoneHasNoSignal { microphoneHasNoSignal = false }
+        }
+    }
+
     private func handle(_ error: Error) {
+        if (error as? AppFailure) == .microphoneUnavailable { microphoneAvailable = false }
         let message = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
         status = .error(message)
         refreshCachedModelAvailability()

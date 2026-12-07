@@ -10,6 +10,7 @@ final class AudioCaptureService: AudioCapturing {
 
     var onAudioLevel: ((Float) -> Void)?
     var onSamples: (@Sendable ([Float]) -> Void)?
+    var isMicrophoneAvailable: Bool { MicrophoneLiveCaptureService.isInputAvailable }
     private(set) var activeTranscriptArchive: TranscriptArchive?
 
     private let capture = MicrophoneLiveCaptureService()
@@ -45,7 +46,7 @@ final class AudioCaptureService: AudioCapturing {
             }
         }
         do {
-            try capture.start()
+            try capture.start(onFailure: onFailure)
         } catch {
             capture.onSamples = nil
             capture.onAudioLevel = nil

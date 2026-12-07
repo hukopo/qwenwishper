@@ -9,13 +9,13 @@ struct MenuBarContentView: View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
                 HStack {
-                    Image(systemName: controller.status.systemImage)
+                    Image(systemName: controller.microphoneHasNoSignal ? "mic.slash" : controller.status.systemImage)
                     VStack(alignment: .leading) {
                         Text("QwenWhisper")
                             .font(.headline)
-                        Text(controller.status.label)
+                        Text(controller.microphoneHasNoSignal ? "No sound from microphone" : controller.status.label)
                             .font(.caption)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(controller.microphoneHasNoSignal ? Color.orange : .secondary)
                     }
                 }
                 Spacer()
@@ -79,7 +79,15 @@ struct MenuBarContentView: View {
 
             GroupBox("Permissions") {
                 VStack(alignment: .leading, spacing: 6) {
-                    Label(controller.microphoneAuthorized ? "Microphone granted" : "Microphone missing", systemImage: controller.microphoneAuthorized ? "checkmark.circle.fill" : "xmark.circle")
+                    if !controller.microphoneAvailable {
+                        Label("Microphone unavailable", systemImage: "mic.slash")
+                            .foregroundStyle(.orange)
+                    } else {
+                        Label(
+                            controller.microphoneAuthorized ? "Microphone access granted" : "Microphone access required",
+                            systemImage: controller.microphoneAuthorized ? "checkmark.circle.fill" : "xmark.circle"
+                        )
+                    }
                     Label(controller.screenCaptureAuthorized ? "Screen capture granted" : "Screen capture missing", systemImage: controller.screenCaptureAuthorized ? "checkmark.circle.fill" : "xmark.circle")
                     Label(controller.accessibilityAuthorized ? "Accessibility granted" : "Accessibility missing", systemImage: controller.accessibilityAuthorized ? "checkmark.circle.fill" : "xmark.circle")
                     Button("Refresh Permissions") {
@@ -136,6 +144,12 @@ struct MenuBarContentView: View {
             CopyableTextSection(title: "Recent Logs", text: controller.diagnosticsText, font: .caption.monospaced(), minHeight: 120)
         }
         .padding(14)
+        .task {
+            while !Task.isCancelled {
+                controller.refreshMicrophoneAvailability()
+                try? await Task.sleep(for: .seconds(1))
+            }
+        }
     }
 
 }

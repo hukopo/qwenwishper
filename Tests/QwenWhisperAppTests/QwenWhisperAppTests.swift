@@ -204,6 +204,7 @@ func settingsStoreReturnsDefaultsWhenEmpty() {
 
     #expect(store.load() == .defaults)
     #expect(store.load().maxRecordingSeconds == 900)
+    #expect(store.load().liveDictationPreviewEnabled)
 }
 
 @Test(arguments: [120, 180, 600])
@@ -263,10 +264,20 @@ func settingsStoreRoundTripsSettings() throws {
     var settings = AppSettings.defaults
     settings.pasteDelayMs = 240
     settings.hotkey = HotkeyDescriptor.Preset.controlOptionSpace.descriptor
+    settings.liveDictationPreviewEnabled = false
 
     try store.save(settings)
 
     #expect(store.load() == settings)
+}
+
+@Test
+func olderSettingsEnableLiveDictationPreview() throws {
+    let encoded = try JSONEncoder().encode(AppSettings.defaults)
+    var legacy = try #require(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+    legacy.removeValue(forKey: "liveDictationPreviewEnabled")
+    let decoded = try JSONDecoder().decode(AppSettings.self, from: JSONSerialization.data(withJSONObject: legacy))
+    #expect(decoded.liveDictationPreviewEnabled)
 }
 
 @Test
@@ -314,10 +325,11 @@ func settingsStoreNormalizesMissingSelectedPreset() throws {
 }
 
 @MainActor
-@Test
-func appControllerCompletesThePipelineWithInjectedServices() async throws {
-    let defaults = UserDefaults(suiteName: #function)!
-    defaults.removePersistentDomain(forName: #function)
+@Test(arguments: [true, false])
+func appControllerCompletesThePipelineWithInjectedServices(previewEnabled: Bool) async throws {
+    let suite = "\(#function)-\(previewEnabled)"
+    let defaults = UserDefaults(suiteName: suite)!
+    defaults.removePersistentDomain(forName: suite)
     let settingsStore = SettingsStore(defaults: defaults)
     let logger = AppLogger()
     let permissions = MockPermissionManager(microphoneAllowed: true, accessibilityAllowed: true)
@@ -327,9 +339,11 @@ func appControllerCompletesThePipelineWithInjectedServices() async throws {
     let rewriter = MockTextRewriter(resultText: "Привет, мир.")
     let injector = MockTextInjector()
     let models = MockModelRuntime()
+    var settings = AppSettings.defaults
+    settings.liveDictationPreviewEnabled = previewEnabled
 
     let controller = AppController(
-        settings: .defaults,
+        settings: settings,
         dependencies: .init(
             settingsStore: settingsStore,
             logger: logger,
@@ -349,18 +363,34 @@ func appControllerCompletesThePipelineWithInjectedServices() async throws {
     #expect(controller.isRecordingActive)
     #expect(audio.requestedMaxDuration == .seconds(900))
     controller.refreshPermissions(promptForAccessibility: false)
-    audio.onSamples?(Array(repeating: 0.1, count: 12_000))
-    let deadline = ContinuousClock.now + .seconds(2)
-    while controller.liveDictationText.isEmpty && ContinuousClock.now < deadline {
-        try await Task.sleep(for: .milliseconds(25))
+    if previewEnabled {
+        audio.onSamples?(Array(repeating: 0.1, count: 12_000))
+        let deadline = ContinuousClock.now + .seconds(2)
+        while controller.liveDictationText.isEmpty && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        #expect(controller.liveDictationText == "черновик")
+    } else {
+        #expect(audio.onSamples == nil)
+        #expect(controller.liveDictationText.isEmpty)
+        #expect(!controller.microphoneHasNoSignal)
+        let deadline = ContinuousClock.now + .seconds(5)
+        while !controller.microphoneHasNoSignal && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        #expect(controller.microphoneHasNoSignal)
+        audio.onAudioLevel?(-160)
+        #expect(controller.microphoneHasNoSignal)
+        audio.onAudioLevel?(-28)
+        #expect(!controller.microphoneHasNoSignal)
     }
-    #expect(controller.liveDictationText == "черновик")
     #expect(controller.isRecordingActive)
     #expect(injector.insertedTexts.isEmpty)
 
     await controller.toggleRecording()
 
     #expect(controller.status == PipelineStatus.idle)
+    #expect(!controller.microphoneHasNoSignal)
     #expect(controller.liveDictationText.isEmpty)
     #expect(controller.lastSnapshot?.sourceText == "привет мир")
     #expect(controller.lastSnapshot?.rewrittenText == "Привет, мир.")
@@ -447,6 +477,46 @@ func appControllerFailsFastWhenMicrophonePermissionIsDenied() async throws {
     #expect(!controller.isRecordingActive)
 }
 
+@MainActor
+@Test(arguments: [false, true])
+func appControllerRejectsMissingMicrophoneBeforeCapture(isLive: Bool) async throws {
+    let defaults = UserDefaults(suiteName: "\(#function)-\(isLive)")!
+    let audio = MockAudioCaptureService(durationSeconds: 1)
+    audio.isMicrophoneAvailable = false
+    let liveTranslator = MockLiveTranslator()
+    let controller = AppController(
+        settings: .defaults,
+        dependencies: .init(
+            settingsStore: SettingsStore(defaults: defaults),
+            logger: AppLogger(),
+            permissionManager: MockPermissionManager(microphoneAllowed: true, accessibilityAllowed: true),
+            launchAtLoginService: MockLaunchAtLoginService(),
+            hotkeyMonitor: MockHotkeyMonitor(),
+            audioCaptureService: audio,
+            speechRecognizer: MockSpeechRecognizer(resultText: "ignored"),
+            textRewriter: MockTextRewriter(resultText: "ignored"),
+            textInjector: MockTextInjector(),
+            modelRuntime: MockModelRuntime(),
+            liveTranslator: liveTranslator
+        )
+    )
+
+    if isLive {
+        await controller.toggleLiveTranslation()
+    } else {
+        await controller.toggleRecording()
+    }
+
+    #expect(controller.status == .error("Microphone unavailable."))
+    #expect(!controller.microphoneAvailable)
+    #expect(audio.startCalls == 0)
+    #expect(await liveTranslator.startCallCount == 0)
+
+    audio.isMicrophoneAvailable = true
+    controller.refreshMicrophoneAvailability()
+    #expect(controller.microphoneAvailable)
+}
+
 private final class MockPermissionManager: PermissionManaging, @unchecked Sendable {
     let microphoneAllowed: Bool
     let accessibilityAllowed: Bool
@@ -483,6 +553,7 @@ private final class MockLaunchAtLoginService: LaunchAtLoginManaging {
 }
 
 private final class MockAudioCaptureService: AudioCapturing {
+    var isMicrophoneAvailable = true
     var onAudioLevel: ((Float) -> Void)?
     var onSamples: (@Sendable ([Float]) -> Void)?
     var activeTranscriptArchive: TranscriptArchive? { nil }
@@ -741,6 +812,8 @@ func systemAudioInterruptionShowsErrorAndDoesNotPastePartialText(checkpointFaile
     let archive = TranscriptArchive.create(in: root)
     let liveTranslator = MockLiveTranslator()
     let injector = MockTextInjector()
+    let audio = MockAudioCaptureService(durationSeconds: 1)
+    audio.isMicrophoneAvailable = false
     var settings = AppSettings.defaults
     settings.hotkeyStartsLive = true
     settings.liveAudioSource = .systemAudio
@@ -755,7 +828,7 @@ func systemAudioInterruptionShowsErrorAndDoesNotPastePartialText(checkpointFaile
             permissionManager: MockPermissionManager(microphoneAllowed: true, accessibilityAllowed: true, screenCaptureAllowed: true),
             launchAtLoginService: MockLaunchAtLoginService(),
             hotkeyMonitor: MockHotkeyMonitor(),
-            audioCaptureService: MockAudioCaptureService(durationSeconds: 1),
+            audioCaptureService: audio,
             speechRecognizer: MockSpeechRecognizer(resultText: "ignored"),
             textRewriter: MockTextRewriter(resultText: "ignored"),
             textInjector: injector,

@@ -53,6 +53,7 @@ protocol TextInjector: Sendable {
 
 @MainActor
 protocol AudioCapturing: AnyObject {
+    var isMicrophoneAvailable: Bool { get }
     var onAudioLevel: ((Float) -> Void)? { get set }
     var onSamples: (@Sendable ([Float]) -> Void)? { get set }
     var activeTranscriptArchive: TranscriptArchive? { get }

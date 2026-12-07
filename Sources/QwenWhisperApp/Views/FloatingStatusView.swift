@@ -6,8 +6,6 @@ struct FloatingStatusView: View {
     @ObservedObject var state: PanelState
     let onErrorTapped: () -> Void
 
-    @State private var barLevels: [Float] = [0.15, 0.25, 0.2, 0.3, 0.15]
-
     var body: some View {
         mainContent
             .padding(.horizontal, 12)
@@ -19,17 +17,6 @@ struct FloatingStatusView: View {
             .scaleEffect(x: 1, y: state.isVisible ? 1 : 0.01, anchor: .center)
             .opacity(state.isVisible ? 1 : 0)
             .animation(.spring(duration: 0.2, bounce: 0.1), value: state.isVisible)
-            .task(id: controller.status == .recording || controller.status.isLive) {
-                guard controller.status == .recording || controller.status.isLive else { return }
-                while !Task.isCancelled {
-                    let rawLevel = controller.audioLevel
-                    let normalized = Float(max(0, min(1, Double((rawLevel + 50) / 50))))
-                    barLevels = (0 ..< 5).map { _ in
-                        max(0.06, min(1.0, normalized + Float.random(in: -0.3 ... 0.3)))
-                    }
-                    try? await Task.sleep(for: .milliseconds(80))
-                }
-            }
     }
 
     @ViewBuilder
@@ -39,30 +26,36 @@ struct FloatingStatusView: View {
         } else if let resultText = state.resultText {
             resultView(resultText)
         } else if controller.status == .recording {
-            liveDictationView
+            if controller.settings.liveDictationPreviewEnabled {
+                liveDictationView
+            } else {
+                compactCapture(controller.microphoneHasNoSignal ? "" : "Recording audio…")
+            }
         } else {
             pipelineContent
         }
     }
 
     private func recoveryView(_ recovery: RecordingRecovery, message: String) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
+        let hasText = !recovery.transcript.isEmpty || !recovery.output.isEmpty
+        let title = recovery.isPartial ? "Partial result" : "Saved result"
+        return VStack(alignment: .leading, spacing: 8) {
             HStack {
-                Label(recovery.isPartial ? "Partial result" : "Saved result", systemImage: "exclamationmark.triangle.fill")
+                Label(hasText ? title : message, systemImage: "exclamationmark.triangle.fill")
                     .font(.headline)
+                    .lineLimit(2)
                 Spacer()
                 Button("Close", action: onErrorTapped)
             }
-            Text(message)
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .lineLimit(3)
-
-            if recovery.transcript.isEmpty && recovery.output.isEmpty {
+            if !hasText {
                 Text("No text was recognized before the interruption.")
                     .frame(maxHeight: .infinity, alignment: .topLeading)
                     .font(.callout)
             } else {
+                Text(message)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(3)
                 VStack(alignment: .leading, spacing: 8) {
                     if !recovery.transcript.isEmpty {
                         recoveredText("Transcript", text: recovery.transcript)
@@ -111,9 +104,9 @@ struct FloatingStatusView: View {
         VStack(alignment: .leading, spacing: 7) {
             HStack(spacing: 8) {
                 audioBars
-                Text(controller.dictationPreviewUnavailable ? "Live preview unavailable" : "Live transcript")
+                Text(dictationHeader)
                     .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(.white)
+                    .foregroundStyle(controller.microphoneHasNoSignal ? Color.orange : .white)
                 Spacer()
                 Text(controller.selectedSpeechModelTitle)
                     .font(.system(size: 11))
@@ -121,7 +114,7 @@ struct FloatingStatusView: View {
                     .lineLimit(1)
             }
             if controller.liveDictationText.isEmpty {
-                Text(controller.dictationPreviewUnavailable ? "Recording audio…" : "Listening…")
+                Text(dictationPlaceholder)
                     .font(.system(size: 14))
                     .foregroundStyle(.white.opacity(0.65))
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
@@ -139,6 +132,16 @@ struct FloatingStatusView: View {
         .padding(.horizontal, 4)
         .padding(.vertical, 3)
         .frame(width: 398, height: 92)
+    }
+
+    private var dictationHeader: String {
+        if controller.microphoneHasNoSignal { return "No sound from microphone" }
+        return controller.dictationPreviewUnavailable ? "Live preview unavailable" : "Live transcript"
+    }
+
+    private var dictationPlaceholder: String {
+        if controller.microphoneHasNoSignal { return "Check mute and the input level." }
+        return controller.dictationPreviewUnavailable ? "Recording audio…" : "Listening…"
     }
 
     private func resultView(_ text: String) -> some View {
@@ -172,25 +175,22 @@ struct FloatingStatusView: View {
     private var pipelineContent: some View {
         switch controller.status {
         case .loadingModels, .liveCapturing, .liveTranscribing, .liveTranslating:
-            HStack(spacing: 10) {
-                audioBars
-                Text(liveText)
-                    .font(.system(size: 12))
-                    .foregroundStyle(.white)
-                    .lineLimit(2)
-                    .truncationMode(.head)
-                    .frame(width: 183, alignment: .leading)
-            }
+            compactCapture(liveText)
         case .transcribing, .pasting, .rewriting:
             ProgressView()
                 .tint(.white)
                 .scaleEffect(0.8)
                 .frame(width: 18, height: 18)
-        case .error:
-            Image(systemName: "exclamationmark")
-                .font(.system(size: 13, weight: .bold))
-                .foregroundStyle(.white)
-                .frame(width: 18, height: 18)
+        case .error(let message):
+            Label {
+                Text(message)
+                    .lineLimit(2)
+                    .frame(width: 181, alignment: .leading)
+            } icon: {
+                Image(systemName: "exclamationmark.triangle.fill")
+            }
+            .font(.system(size: 12, weight: .semibold))
+            .foregroundStyle(.white)
         default:
             Color.clear
                 .frame(width: 18, height: 18)
@@ -199,19 +199,43 @@ struct FloatingStatusView: View {
 
     private var liveText: String {
         guard controller.latestLiveTranslationText.isEmpty else { return controller.latestLiveTranslationText }
+        if controller.microphoneHasNoSignal { return "" }
         return controller.status == .loadingModels ? "Loading model…" : "Listening…"
     }
 
+    private func compactCapture(_ text: String) -> some View {
+        HStack(spacing: 10) {
+            audioBars
+            VStack(alignment: .leading, spacing: 2) {
+                if controller.microphoneHasNoSignal {
+                    Text("No sound from microphone")
+                        .fontWeight(.semibold)
+                        .foregroundStyle(.orange)
+                }
+                Text(text.isEmpty ? "Check mute and the input level." : text)
+                    .foregroundStyle(.white)
+                    .lineLimit(controller.microphoneHasNoSignal ? 1 : 2)
+                    .truncationMode(.head)
+            }
+            .font(.system(size: 12))
+            .frame(width: 183, alignment: .leading)
+        }
+    }
+
     private var audioBars: some View {
-        HStack(alignment: .bottom, spacing: 3) {
+        let floor = LiveAudioCaptureSupport.minimumAudibleLevel
+        let level = CGFloat((controller.audioLevel - floor) / (-12 - floor))
+        let normalized = min(1, max(0, level))
+        return HStack(alignment: .bottom, spacing: 3) {
             ForEach(0 ..< 5, id: \.self) { i in
                 RoundedRectangle(cornerRadius: 1.5)
-                    .fill(Color.white)
-                    .frame(width: 3, height: max(3, CGFloat(barLevels[i]) * 20))
-                    .animation(.easeInOut(duration: 0.1), value: barLevels[i])
+                    .fill(controller.microphoneHasNoSignal ? Color.orange : .white)
+                    .frame(width: 3, height: max(3, normalized * CGFloat(20 - abs(i - 2) * 4)))
+                    .animation(.easeOut(duration: 0.08), value: normalized)
             }
         }
         .frame(width: 27, height: 20)
+        .accessibilityHidden(true)
     }
 
     private var pillBackground: some View {
@@ -232,6 +256,9 @@ struct FloatingStatusView: View {
         }
         if state.resultText != nil {
             return (.black.opacity(0.85), Color.white.opacity(0.35))
+        }
+        if controller.microphoneHasNoSignal {
+            return (.black.opacity(0.9), .orange.opacity(0.85))
         }
         switch controller.status {
         case .error:

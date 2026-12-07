@@ -186,7 +186,9 @@ enum PipelineStatus: Equatable {
 }
 
 enum AppFailure: LocalizedError, Equatable {
+    case microphoneUnavailable
     case microphoneDenied
+    case microphoneInterrupted
     case screenCaptureDenied
     case systemAudioInterrupted(String)
     case accessibilityDenied
@@ -205,8 +207,12 @@ enum AppFailure: LocalizedError, Equatable {
 
     var errorDescription: String? {
         switch self {
+        case .microphoneUnavailable:
+            "Microphone unavailable."
         case .microphoneDenied:
             "Microphone access is required."
+        case .microphoneInterrupted:
+            "The microphone connection changed. Start a new recording."
         case .screenCaptureDenied:
             "Screen Recording access is required for system-audio capture."
         case .systemAudioInterrupted(let message):

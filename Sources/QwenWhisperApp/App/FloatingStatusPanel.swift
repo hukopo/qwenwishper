@@ -89,7 +89,7 @@ final class FloatingStatusPanel {
 
     private func updateForStatus(_ status: PipelineStatus) {
         currentStatus = status
-        if case .error = status, controller?.recordingRecovery != nil {
+        if case .error = status {
             resultHideTask?.cancel()
             state.resultText = nil
             show()
@@ -132,10 +132,12 @@ final class FloatingStatusPanel {
         guard let panel else { return }
         let size = if case .error = currentStatus, controller?.recordingRecovery != nil {
             Self.recoverySize
+        } else if case .error = currentStatus {
+            Self.resultSize
         } else if state.resultText != nil || currentStatus == .loadingModels || currentStatus.isLive {
             Self.resultSize
         } else if currentStatus == .recording {
-            Self.dictationSize
+            controller?.settings.liveDictationPreviewEnabled == false ? Self.resultSize : Self.dictationSize
         } else {
             Self.pipelineSize
         }

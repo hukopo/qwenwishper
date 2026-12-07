@@ -59,6 +59,13 @@ private struct GeneralTab: View {
                 set: { controller.settings.qwenEnabled = $0; controller.saveSettings() }
             ))
 
+            Toggle("Show live transcription during dictation", isOn: Binding(
+                get: { controller.settings.liveDictationPreviewEnabled },
+                set: { controller.settings.liveDictationPreviewEnabled = $0; controller.saveSettings() }
+            ))
+            .disabled(!controller.canEditDictationPreview)
+            .help("When off, the transcript appears after you stop recording.")
+
             Toggle("Enable logging", isOn: Binding(
                 get: { controller.settings.loggingEnabled },
                 set: { controller.settings.loggingEnabled = $0; controller.saveSettings() }

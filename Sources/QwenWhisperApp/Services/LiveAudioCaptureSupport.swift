@@ -3,6 +3,7 @@ import Foundation
 
 enum LiveAudioCaptureSupport {
     static let targetSampleRate = 16_000.0
+    static let minimumAudibleLevel: Float = -58
     static let transcriptionWindowFrames = Int(targetSampleRate) * 20
 
     static func makeTargetFormat() -> AVAudioFormat {

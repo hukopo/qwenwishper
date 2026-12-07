@@ -34,7 +34,7 @@ final class DictationPreviewBuffer: @unchecked Sendable {
             }
             lastFrame = update.position
             var text = ""
-            if LiveAudioCaptureSupport.audioLevel(for: update.samples) > -58 {
+            if LiveAudioCaptureSupport.audioLevel(for: update.samples) > LiveAudioCaptureSupport.minimumAudibleLevel {
                 do {
                     text = try await recognizer.transcribePreview(samples: update.samples).collapsingWhitespace()
                 } catch {
