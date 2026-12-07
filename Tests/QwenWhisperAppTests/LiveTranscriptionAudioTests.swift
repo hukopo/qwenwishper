@@ -64,6 +64,8 @@ func liveTranscriptionAudioShowsWordsWhileSpeakingAndEndsWithFullText() async th
         .deletingLastPathComponent()
         .appendingPathComponent("Fixtures/live-ru.m4a")
     let capture = try FileAudioCapture(url: fixture)
+    let recoveryDirectory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: recoveryDirectory) }
     let downloadTestModel = ProcessInfo.processInfo.environment["DOWNLOAD_LIVE_TEST_MODEL"] == "1"
     let cache = downloadTestModel
         ? FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
@@ -72,7 +74,7 @@ func liveTranscriptionAudioShowsWordsWhileSpeakingAndEndsWithFullText() async th
         if downloadTestModel { try? FileManager.default.removeItem(at: cache) }
     }
     let modelManager = ModelManager(rootURL: cache)
-    let service = RealtimeTranslationService(modelManager: modelManager, makeCapture: { _ in capture })
+    let service = RealtimeTranslationService(modelManager: modelManager, recoveryDirectory: recoveryDirectory, makeCapture: { _ in capture })
     let log = UpdateLog()
     let modelID = ProcessInfo.processInfo.environment["LIVE_ASR_MODEL"] ?? AppSettings.defaults.whisperModelID
     if downloadTestModel {
@@ -88,7 +90,7 @@ func liveTranscriptionAudioShowsWordsWhileSpeakingAndEndsWithFullText() async th
         qwenModelID: AppSettings.defaults.qwenModelID,
         updateInterval: .milliseconds(AppSettings.defaults.liveTranslationIntervalMs)
     )
-    try await service.start(
+    _ = try await service.start(
         configuration: configuration,
         onAudioLevel: { _ in },
         onTextModelProgress: { _ in },
@@ -96,7 +98,7 @@ func liveTranscriptionAudioShowsWordsWhileSpeakingAndEndsWithFullText() async th
             let finished = capture.finished
             Task { await log.add(update.translatedText, captureFinished: finished) }
         },
-        onCaptureFailure: { error in Issue.record(error) }
+        onCaptureFailure: { error, _ in Issue.record(error) }
     )
 
     // Wait for the audio to play out, then give the loop a moment to decode the tail.
@@ -115,7 +117,11 @@ func liveTranscriptionAudioShowsWordsWhileSpeakingAndEndsWithFullText() async th
     }
 
     let interruptedCapture = try FileAudioCapture(url: fixture)
-    let interruptedService = RealtimeTranslationService(modelManager: modelManager, makeCapture: { _ in interruptedCapture })
+    let interruptedService = RealtimeTranslationService(
+        modelManager: modelManager,
+        recoveryDirectory: recoveryDirectory,
+        makeCapture: { _ in interruptedCapture }
+    )
     var systemAudioConfiguration = configuration
     systemAudioConfiguration.source = .systemAudio
     let error = AppFailure.systemAudioInterrupted("Test audio source disconnected.")
@@ -125,7 +131,7 @@ func liveTranscriptionAudioShowsWordsWhileSpeakingAndEndsWithFullText() async th
         reporter.finish()
     }
     defer { timeout.cancel() }
-    try await interruptedService.start(
+    let interruptedArchive = try #require(try await interruptedService.start(
         configuration: systemAudioConfiguration,
         onAudioLevel: { _ in },
         onTextModelProgress: { _ in },
@@ -133,14 +139,15 @@ func liveTranscriptionAudioShowsWordsWhileSpeakingAndEndsWithFullText() async th
             #expect(!update.isFinal)
             interruptedCapture.interrupt(with: error)
         },
-        onCaptureFailure: { failure in
+        onCaptureFailure: { failure, _ in
             reporter.yield(failure)
             reporter.finish()
         }
-    )
+    ))
     var failuresIterator = failures.makeAsyncIterator()
     #expect(await failuresIterator.next() == error)
     await #expect(throws: error) {
         try await interruptedService.stop()
     }
+    #expect(!interruptedArchive.recovery().transcript.isEmpty)
 }

@@ -485,6 +485,7 @@ private final class MockLaunchAtLoginService: LaunchAtLoginManaging {
 private final class MockAudioCaptureService: AudioCapturing {
     var onAudioLevel: ((Float) -> Void)?
     var onSamples: (@Sendable ([Float]) -> Void)?
+    var activeTranscriptArchive: TranscriptArchive? { nil }
     private let recordingURL: URL
     private let durationSecondsValue: TimeInterval
     private(set) var startCalls = 0
@@ -499,7 +500,11 @@ private final class MockAudioCaptureService: AudioCapturing {
         FileManager.default.createFile(atPath: recordingURL.path, contents: Data("audio".utf8))
     }
 
-    func startRecording(maxDuration: Duration, onMaxDurationReached: @escaping @Sendable () -> Void) throws {
+    func startRecording(
+        maxDuration: Duration,
+        onMaxDurationReached: @escaping @Sendable () -> Void,
+        onFailure: @escaping @Sendable (AppFailure) -> Void
+    ) throws {
         requestedMaxDuration = maxDuration
         startCalls += 1
     }
@@ -580,7 +585,7 @@ private actor MockLiveTranslator: LiveTranslating {
     private(set) var startCallCount = 0
     private(set) var stopCallCount = 0
     private var publish: (@MainActor @Sendable (LiveTranslationUpdate) -> Void)?
-    private var reportCaptureFailure: (@MainActor @Sendable (AppFailure) async -> Void)?
+    private var reportCaptureFailure: (@MainActor @Sendable (AppFailure, TranscriptArchive?) async -> Void)?
     private var translates = false
 
     init(finalizes: Bool = true) {
@@ -592,8 +597,8 @@ private actor MockLiveTranslator: LiveTranslating {
         onAudioLevel: @escaping @Sendable (Float) -> Void,
         onTextModelProgress: @escaping @Sendable (ModelAvailability.State) -> Void,
         onUpdate: @escaping @MainActor @Sendable (LiveTranslationUpdate) -> Void,
-        onCaptureFailure: @escaping @MainActor @Sendable (AppFailure) async -> Void
-    ) async throws {
+        onCaptureFailure: @escaping @MainActor @Sendable (AppFailure, TranscriptArchive?) async -> Void
+    ) async throws -> TranscriptArchive? {
         startCallCount += 1
         publish = onUpdate
         reportCaptureFailure = onCaptureFailure
@@ -605,10 +610,11 @@ private actor MockLiveTranslator: LiveTranslating {
             translatedText: translates ? "привет мир" : "hello world",
             isFinal: false
         ))
+        return nil
     }
 
-    func interruptCapture(_ error: AppFailure) async {
-        await reportCaptureFailure?(error)
+    func interruptCapture(_ error: AppFailure, archive: TranscriptArchive) async {
+        await reportCaptureFailure?(error, archive)
     }
 
     func stop() async throws -> String? {
@@ -722,19 +728,23 @@ func hotkeyPastesOnlyWhenLiveTranslationFinishes(finalizes: Bool) async throws {
     #expect(controller.liveTranslationSnapshot?.isFinal == finalizes)
     #expect(controller.liveTranslationSnapshot?.transcriptText == "hello world and goodbye")
     if !finalizes {
-        #expect(controller.liveTranslationSnapshot?.translatedText == "")
+        #expect(controller.liveTranslationSnapshot?.translatedText == "привет мир")
         #expect(controller.status == .error(AppFailure.translationFailed("Could not translate the final words.").localizedDescription))
     }
 }
 
 @MainActor
-@Test
-func systemAudioInterruptionShowsErrorAndDoesNotPastePartialText() async {
+@Test(arguments: [false, true])
+func systemAudioInterruptionShowsErrorAndDoesNotPastePartialText(checkpointFailed: Bool) async throws {
+    let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let archive = TranscriptArchive.create(in: root)
     let liveTranslator = MockLiveTranslator()
     let injector = MockTextInjector()
     var settings = AppSettings.defaults
     settings.hotkeyStartsLive = true
     settings.liveAudioSource = .systemAudio
+    settings.liveTranslationTargetLanguage = .russian
     settings.pasteDelayMs = 0
 
     let controller = AppController(
@@ -755,18 +765,45 @@ func systemAudioInterruptionShowsErrorAndDoesNotPastePartialText() async {
     )
 
     await controller.handleHotkey()
-    #expect(controller.latestLiveTranslationText == "hello world")
+    #expect(controller.latestLiveTranslationText == "привет мир")
 
-    let error = AppFailure.systemAudioInterrupted("The audio source disconnected.")
-    await liveTranslator.interruptCapture(error)
+    let checkpoint = checkpointFailed ? "hello" : "hello world and goodbye"
+    try archive.saveTranscript(checkpoint)
+    let error = checkpointFailed
+        ? AppFailure.transcriptSaveFailed("The volume is full.")
+        : AppFailure.systemAudioInterrupted("The audio source disconnected.")
+    await liveTranslator.interruptCapture(error, archive: archive)
 
     #expect(controller.status == .error(error.localizedDescription))
     #expect(!controller.isLiveTranslationActive)
-    #expect(controller.liveTranslationSnapshot?.transcriptText == "hello world")
+    #expect(controller.liveTranslationSnapshot?.transcriptText == (checkpointFailed ? "hello world" : checkpoint))
     #expect(controller.liveTranslationSnapshot?.isFinal == false)
-    #expect(controller.latestLiveTranslationText.isEmpty)
+    #expect(controller.latestLiveTranslationText == "привет мир")
     #expect(injector.insertedTexts.isEmpty)
     #expect(await liveTranslator.stopCallCount == 1)
+    #expect(controller.recordingRecovery?.transcript == (checkpointFailed ? "hello world" : checkpoint))
+    #expect(controller.recordingRecovery?.output == "привет мир")
+    #expect(controller.recordingRecovery?.isPartial == true)
+    #expect(controller.recordingRecovery?.archive?.directory == archive.directory)
+}
+
+@Test
+func transcriptArchiveRestoresTextAfterReopeningAndKeepsItAfterDismissal() throws {
+    let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let archive = TranscriptArchive.create(in: root)
+    try archive.saveTranscript("already recognized")
+    try archive.saveOutput("уже переведено")
+    try archive.saveOutput("")
+
+    let restored = try #require(TranscriptArchive.latestUnfinished(in: root))
+    #expect(restored.transcript == "already recognized")
+    #expect(restored.output == "уже переведено")
+    try archive.markHandled()
+    #expect(TranscriptArchive.latestUnfinished(in: root) == nil)
+    #expect(archive.recovery().output == "уже переведено")
+    try archive.removeAfterDelivery()
+    #expect(!FileManager.default.fileExists(atPath: archive.directory.path))
 }
 
 @Test

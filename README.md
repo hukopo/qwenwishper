@@ -54,6 +54,7 @@ Any other WhisperKit or MLX model can be set via "Custom" in Settings. Qwen can 
 - **Nothing gets pasted**: re-grant Accessibility (see above), or raise the paste delay in Settings.
 - **No text transcribed**: check the microphone permission and the logs in the popover.
 - **System audio translation won't start**: grant Screen Recording and restart the app.
+- **A recording was interrupted**: QwenWhisper opens a panel with the text recognized so far and a copy button. The latest unfinished result reopens when you relaunch the app.
 - **First run is slow**: models are downloading. Later runs load from cache.
 
 ## Build

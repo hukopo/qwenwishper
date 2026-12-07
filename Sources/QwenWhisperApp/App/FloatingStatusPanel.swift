@@ -17,14 +17,17 @@ final class FloatingStatusPanel {
     private static let dictationSize = CGSize(width: 438, height: 122)
     // text(190) + spacing(10) + button(20) + h-pad(24) = 244; 2-line text + v-pad = 52
     private static let resultSize = CGSize(width: 248, height: 52)
+    private static let recoverySize = CGSize(width: 464, height: 286)
 
     private var panel: NSPanel?
+    private weak var controller: AppController?
     let state = PanelState()
     private var cancellables = Set<AnyCancellable>()
     private var currentStatus: PipelineStatus = .idle
     private var resultHideTask: Task<Void, Never>?
 
     func setup(controller: AppController) {
+        self.controller = controller
         let contentView = FloatingStatusView(controller: controller, state: state) { [weak controller] in
             controller?.dismissError()
         }
@@ -86,6 +89,12 @@ final class FloatingStatusPanel {
 
     private func updateForStatus(_ status: PipelineStatus) {
         currentStatus = status
+        if case .error = status, controller?.recordingRecovery != nil {
+            resultHideTask?.cancel()
+            state.resultText = nil
+            show()
+            return
+        }
         if state.resultText != nil, status == .recording || status == .loadingModels || status.isLive {
             dismissResult()
             return
@@ -121,7 +130,9 @@ final class FloatingStatusPanel {
 
     private func show() {
         guard let panel else { return }
-        let size = if state.resultText != nil || currentStatus == .loadingModels || currentStatus.isLive {
+        let size = if case .error = currentStatus, controller?.recordingRecovery != nil {
+            Self.recoverySize
+        } else if state.resultText != nil || currentStatus == .loadingModels || currentStatus.isLive {
             Self.resultSize
         } else if currentStatus == .recording {
             Self.dictationSize

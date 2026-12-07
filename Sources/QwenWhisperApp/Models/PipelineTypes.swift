@@ -192,6 +192,8 @@ enum AppFailure: LocalizedError, Equatable {
     case accessibilityDenied
     case alreadyBusy
     case recordingNotActive
+    case recordingSaveFailed(String)
+    case transcriptSaveFailed(String)
     case liveTranslationNotActive
     case emptySpeech
     case modelNotDownloaded(String)
@@ -215,6 +217,10 @@ enum AppFailure: LocalizedError, Equatable {
             "The dictation pipeline is already processing another request."
         case .recordingNotActive:
             "Recording is not active."
+        case .recordingSaveFailed(let message):
+            "Could not save the recording. \(message)"
+        case .transcriptSaveFailed(let message):
+            "Could not save the recognized text. \(message)"
         case .liveTranslationNotActive:
             "Live translation is not active."
         case .emptySpeech:

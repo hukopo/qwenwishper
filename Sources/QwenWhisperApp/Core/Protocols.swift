@@ -55,7 +55,12 @@ protocol TextInjector: Sendable {
 protocol AudioCapturing: AnyObject {
     var onAudioLevel: ((Float) -> Void)? { get set }
     var onSamples: (@Sendable ([Float]) -> Void)? { get set }
-    func startRecording(maxDuration: Duration, onMaxDurationReached: @escaping @Sendable () -> Void) throws
+    var activeTranscriptArchive: TranscriptArchive? { get }
+    func startRecording(
+        maxDuration: Duration,
+        onMaxDurationReached: @escaping @Sendable () -> Void,
+        onFailure: @escaping @Sendable (AppFailure) -> Void
+    ) throws
     func stopRecording() throws -> AudioCaptureService.Recording
     func cancelRecording()
 }
@@ -107,8 +112,8 @@ protocol LiveTranslating: Sendable {
         onAudioLevel: @escaping @Sendable (Float) -> Void,
         onTextModelProgress: @escaping @Sendable (ModelAvailability.State) -> Void,
         onUpdate: @escaping @MainActor @Sendable (LiveTranslationUpdate) -> Void,
-        onCaptureFailure: @escaping @MainActor @Sendable (AppFailure) async -> Void
-    ) async throws
+        onCaptureFailure: @escaping @MainActor @Sendable (AppFailure, TranscriptArchive?) async -> Void
+    ) async throws -> TranscriptArchive?
 
     func stop() async throws -> String?
 }

@@ -23,6 +23,7 @@ final class AppController: ObservableObject {
     @Published var audioLevel: Float = -160
     @Published private(set) var liveDictationText = ""
     @Published private(set) var dictationPreviewUnavailable = false
+    @Published private(set) var recordingRecovery: RecordingRecovery?
     @Published var lastSnapshot: DictationSnapshot?
     @Published var modelAvailability = ModelAvailability()
     @Published private(set) var isManagingSpeechModel = false
@@ -65,6 +66,8 @@ final class AppController: ObservableObject {
     private var dictationPreviewTask: Task<Void, Never>?
     private var isRealtimeActive = false
     private var liveSessionID: UUID?
+    private var liveArchive: TranscriptArchive?
+    private var dictationArchive: TranscriptArchive?
     private var hasStarted = false
     private let floatingPanel = FloatingStatusPanel()
 
@@ -169,6 +172,10 @@ final class AppController: ObservableObject {
         hasStarted = true
         NSApp.setActivationPolicy(.accessory)
         floatingPanel.setup(controller: self)
+        if let recovery = TranscriptArchive.latestUnfinished(in: StorageService.makeTranscriptRecoveryURL()) {
+            recordingRecovery = recovery
+            status = .error("The previous recording was interrupted.")
+        }
         installHotkey()
         syncLaunchAtLogin()
         populateDefaultPromptIfNeeded()
@@ -228,7 +235,10 @@ final class AppController: ObservableObject {
     }
 
     func dismissError() {
-        if case .error = status { status = .idle }
+        guard case .error = status else { return }
+        markArchiveHandled(recordingRecovery?.archive)
+        recordingRecovery = nil
+        status = .idle
     }
 
     func openDocumentsPrivacySettings() {
@@ -412,18 +422,23 @@ final class AppController: ObservableObject {
         }
     }
 
-    func toggleRecording() async {
+    func toggleRecording(interruption: AppFailure? = nil) async {
         guard canToggleRecording else { return }
         do {
             if isRecording {
                 record("Toggle requested: stop recording.", level: .info)
-                try await finishRecordingAndProcess()
+                try await finishRecordingAndProcess(interruption: interruption)
             } else {
                 guard !isProcessing else { return }
                 record("Toggle requested: start recording.", level: .info)
                 try await beginRecording()
             }
         } catch {
+            if let archive = dictationArchive {
+                recordingRecovery = archive.recovery(
+                    transcript: latestWhisperText, output: latestQwenText, isPartial: latestQwenText.isEmpty
+                )
+            }
             handle(error)
         }
     }
@@ -448,12 +463,14 @@ final class AppController: ObservableObject {
 
     private func beginRecording() async throws {
         guard canManageSpeechModels else { return }
+        recordingRecovery = nil
+        dictationArchive = nil
         isStartingRecording = true
         defer { isStartingRecording = false }
-        try await modelRuntime.ensureModelsAvailable(settings: settings, needsTextModel: false)
         latestWhisperText = ""
         transcriptModelID = nil
         latestQwenText = ""
+        try await modelRuntime.ensureModelsAvailable(settings: settings, needsTextModel: false)
         let microphoneGranted: Bool
         if microphoneAuthorized {
             microphoneGranted = true
@@ -480,18 +497,28 @@ final class AppController: ObservableObject {
             self?.audioLevel = level
         }
         do {
-            try audioCaptureService.startRecording(maxDuration: .seconds(settings.maxRecordingSeconds)) { [weak self] in
-                Task { @MainActor in
-                    guard let self, self.dictationAudio === audio else { return }
-                    await self.toggleRecording()
+            try audioCaptureService.startRecording(
+                maxDuration: .seconds(settings.maxRecordingSeconds),
+                onMaxDurationReached: { [weak self] in
+                    Task { @MainActor in
+                        guard let self, self.dictationAudio === audio else { return }
+                        await self.toggleRecording()
+                    }
+                },
+                onFailure: { [weak self] error in
+                    Task { @MainActor in
+                        guard let self, self.dictationAudio === audio else { return }
+                        await self.toggleRecording(interruption: error)
+                    }
                 }
-            }
+            )
         } catch {
             audioCaptureService.onSamples = nil
             audioCaptureService.onAudioLevel = nil
             throw error
         }
         dictationAudio = audio
+        dictationArchive = audioCaptureService.activeTranscriptArchive
         status = .recording
         isRecording = true
         dictationPreviewTask = Task { [weak self, speechRecognizer] in
@@ -506,6 +533,11 @@ final class AppController: ObservableObject {
                 guard let self, self.dictationAudio === audio else { return }
                 self.dictationPreviewUnavailable = false
                 self.liveDictationText = text
+                do {
+                    try self.dictationArchive?.saveTranscript(text)
+                } catch {
+                    self.record(error.localizedDescription, level: .warning)
+                }
             }
         }
 
@@ -514,6 +546,8 @@ final class AppController: ObservableObject {
 
     private func startLiveTranslation() async throws {
         guard canManageSpeechModels else { return }
+        recordingRecovery = nil
+        liveArchive = nil
         isStartingLiveTranslation = true
         defer { isStartingLiveTranslation = false }
         let configuration = liveTranslationConfiguration
@@ -546,7 +580,7 @@ final class AppController: ObservableObject {
         audioLevel = -160
 
         do {
-            try await liveTranslator.start(
+            let archive = try await liveTranslator.start(
                 configuration: configuration,
                 onAudioLevel: { [weak self] level in
                     Task { @MainActor in
@@ -565,21 +599,23 @@ final class AppController: ObservableObject {
                     self.liveTranslationSnapshot = .init(
                         configuration: configuration,
                         transcriptText: update.transcriptText,
-                        translatedText: update.translatedText,
+                        translatedText: update.translatedText.isEmpty
+                            ? self.latestLiveTranslationText : update.translatedText,
                         isFinal: update.isFinal,
                         finishedAt: Date()
                     )
                     self.status = configuration.targetLanguage == .original ? .liveTranscribing : .liveTranslating
                 },
-                onCaptureFailure: { [weak self] error in
+                onCaptureFailure: { [weak self] error, archive in
                     guard let self, self.liveSessionID == sessionID else { return }
                     self.liveSessionID = nil
-                    self.liveTranslationSnapshot?.translatedText = ""
                     self.liveTranslationSnapshot?.isFinal = false
+                    self.recoverLiveResult(archive: archive, failure: error)
                     self.handle(error)
                     try? await self.stopLiveTranslation(pasteOnStop: false)
                 }
             )
+            if liveSessionID == sessionID { liveArchive = archive }
         } catch {
             guard liveSessionID == sessionID, !isStoppingLiveTranslation else { return }
             isRealtimeActive = false
@@ -596,27 +632,37 @@ final class AppController: ObservableObject {
     private func stopLiveTranslation(pasteOnStop: Bool) async throws {
         guard isRealtimeActive, !isStoppingLiveTranslation else { return }
         isStoppingLiveTranslation = true
-        defer { isStoppingLiveTranslation = false }
+        defer {
+            isRealtimeActive = false
+            liveSessionID = nil
+            liveTextModelStatus = nil
+            audioLevel = -160
+            isStoppingLiveTranslation = false
+            liveArchive = nil
+        }
 
         let finalText: String?
         do {
-            defer {
-                isRealtimeActive = false
-                liveSessionID = nil
-                liveTextModelStatus = nil
-                audioLevel = -160
-            }
             finalText = try await liveTranslator.stop()
         } catch {
-            liveTranslationSnapshot?.translatedText = ""
             liveTranslationSnapshot?.isFinal = false
-            if case .error = status { return }
+            guard liveSessionID != nil else { return }
+            recoverLiveResult(archive: liveArchive, failure: error)
             throw error
         }
 
+        guard liveSessionID != nil else { return }
         record("Live translation stopped.", level: .info)
-        if case .error = status { return }
-        guard pasteOnStop, let text = finalText, !text.isEmpty else {
+        guard let text = finalText, !text.isEmpty else {
+            if let liveArchive {
+                recoverLiveResult(archive: liveArchive, failure: AppFailure.emptySpeech)
+                throw AppFailure.emptySpeech
+            }
+            status = .idle
+            return
+        }
+        guard pasteOnStop else {
+            removeDeliveredArchive(liveArchive)
             status = .idle
             return
         }
@@ -625,14 +671,55 @@ final class AppController: ObservableObject {
         status = .pasting
         defer {
             isProcessing = false
-            status = .idle
+            if status == .pasting { status = .idle }
         }
-        try await Task.sleep(for: .milliseconds(settings.pasteDelayMs))
-        let insertResult = try textInjector.insert(text: text)
-        record("Inserted live text using \(insertResult.method.rawValue).", level: .info)
+        do {
+            try await Task.sleep(for: .milliseconds(settings.pasteDelayMs))
+            guard liveSessionID != nil else { return }
+            let insertResult = try textInjector.insert(text: text)
+            removeDeliveredArchive(liveArchive)
+            record("Inserted live text using \(insertResult.method.rawValue).", level: .info)
+        } catch {
+            recoverLiveResult(archive: liveArchive, failure: error, isPartial: false)
+            throw error
+        }
     }
 
-    private func finishRecordingAndProcess() async throws {
+    private func recoverLiveResult(archive: TranscriptArchive?, failure: Error, isPartial: Bool = true) {
+        let transcript = liveTranslationSnapshot?.transcriptText ?? ""
+        let output = liveTranslationSnapshot?.configuration.targetLanguage == .original ? "" : latestLiveTranslationText
+        let preferCheckpoint: Bool
+        if case .transcriptSaveFailed? = failure as? AppFailure {
+            preferCheckpoint = false
+        } else {
+            preferCheckpoint = true
+        }
+        let recovery = archive?.recovery(
+            transcript: transcript, output: output, isPartial: isPartial, preferCheckpoint: preferCheckpoint
+        )
+            ?? .init(archive: nil, transcript: transcript, output: output, isPartial: isPartial)
+        recordingRecovery = recovery
+        if !recovery.transcript.isEmpty { liveTranslationSnapshot?.transcriptText = recovery.transcript }
+        if !recovery.output.isEmpty { liveTranslationSnapshot?.translatedText = recovery.output }
+    }
+
+    private func removeDeliveredArchive(_ archive: TranscriptArchive?) {
+        do {
+            try archive?.removeAfterDelivery()
+        } catch {
+            record(error.localizedDescription, level: .warning)
+        }
+    }
+
+    private func markArchiveHandled(_ archive: TranscriptArchive?) {
+        do {
+            try archive?.markHandled()
+        } catch {
+            record(error.localizedDescription, level: .warning)
+        }
+    }
+
+    private func finishRecordingAndProcess(interruption: AppFailure?) async throws {
         guard isRecording else {
             throw AppFailure.recordingNotActive
         }
@@ -643,6 +730,7 @@ final class AppController: ObservableObject {
         let previewTask = dictationPreviewTask
         dictationPreviewTask = nil
         previewTask?.cancel()
+        latestWhisperText = liveDictationText
         liveDictationText = ""
         dictationPreviewUnavailable = false
 
@@ -662,6 +750,7 @@ final class AppController: ObservableObject {
         let stoppedRecording = Result { try audioCaptureService.stopRecording() }
         // Let a cancelled draft decode release the recognizer before the final pass.
         await previewTask?.value
+        if let interruption { throw interruption }
         let recording = try stoppedRecording.get()
         record(
             "Recording finished: \(recording.url.lastPathComponent) (\(String(format: "%.2f", recording.durationSeconds))s).",
@@ -679,6 +768,7 @@ final class AppController: ObservableObject {
         updateModelAvailability(.whisper, to: .ready)
         transcriptModelID = speechModelID
         latestWhisperText = transcription.text
+        try dictationArchive?.saveTranscript(transcription.text)
         record(
             "Transcribed \(String(format: "%.2f", transcription.latency.secondsValue))s audio. textLength=\(transcription.text.count).",
             level: .info
@@ -714,10 +804,13 @@ final class AppController: ObservableObject {
             finalText = transcription.text
         }
         latestQwenText = finalText
+        if settings.qwenEnabled { try dictationArchive?.saveOutput(finalText) }
 
         status = .pasting
         try await Task.sleep(for: .milliseconds(settings.pasteDelayMs))
         let insertResult = try textInjector.insert(text: finalText)
+        removeDeliveredArchive(dictationArchive)
+        dictationArchive = nil
         lastSnapshot = DictationSnapshot(
             sourceText: transcription.text,
             rewrittenText: finalText,

@@ -23,10 +23,12 @@ private final class LiveAudioSampleStore: @unchecked Sendable {
         lock.withLock { finished = true }
     }
 
-    func fail(_ error: AppFailure) {
+    func fail(_ error: AppFailure) -> Bool {
         lock.withLock {
-            failure = failure ?? error
+            guard failure == nil else { return false }
+            failure = error
             finished = true
+            return true
         }
     }
 
@@ -57,6 +59,7 @@ actor RealtimeTranslationService: LiveTranslating {
 
     private let modelManager: ModelManager
     private let makeCapture: @Sendable (AudioInputSource) -> LiveAudioCapturing
+    private let recoveryDirectory: URL
 
     private var loopTask: Task<String?, Error>?
     private var sampleStore: LiveAudioSampleStore?
@@ -66,11 +69,13 @@ actor RealtimeTranslationService: LiveTranslating {
 
     init(
         modelManager: ModelManager,
+        recoveryDirectory: URL = StorageService.makeTranscriptRecoveryURL(),
         makeCapture: @escaping @Sendable (AudioInputSource) -> LiveAudioCapturing = { source in
             source == .microphone ? MicrophoneLiveCaptureService() : SystemAudioCaptureService()
         }
     ) {
         self.modelManager = modelManager
+        self.recoveryDirectory = recoveryDirectory
         self.makeCapture = makeCapture
     }
 
@@ -79,8 +84,8 @@ actor RealtimeTranslationService: LiveTranslating {
         onAudioLevel: @escaping @Sendable (Float) -> Void,
         onTextModelProgress: @escaping @Sendable (ModelAvailability.State) -> Void,
         onUpdate: @escaping @MainActor @Sendable (LiveTranslationUpdate) -> Void,
-        onCaptureFailure: @escaping @MainActor @Sendable (AppFailure) async -> Void
-    ) async throws {
+        onCaptureFailure: @escaping @MainActor @Sendable (AppFailure, TranscriptArchive?) async -> Void
+    ) async throws -> TranscriptArchive? {
         guard loopTask == nil, !isStarting else { throw AppFailure.alreadyBusy }
         isStarting = true
         defer { isStarting = false }
@@ -104,14 +109,16 @@ actor RealtimeTranslationService: LiveTranslating {
 
         guard captureGeneration == generation else { throw CancellationError() }
         let sampleStore = LiveAudioSampleStore()
+        let archive = TranscriptArchive.create(in: recoveryDirectory)
+        let reportFailure: @Sendable (AppFailure) -> Void = { error in
+            // Record the failure before notifying the UI so a concurrent Stop cannot return partial text.
+            guard sampleStore.fail(error) else { return }
+            Task { await onCaptureFailure(error, archive) }
+        }
         let capture = makeCapture(configuration.source)
         capture.onSamples = { sampleStore.append($0) }
         capture.onAudioLevel = onAudioLevel
-        try await capture.start { error in
-            // Record the failure before notifying the UI so a concurrent Stop cannot return partial text.
-            sampleStore.fail(error)
-            Task { await onCaptureFailure(error) }
-        }
+        try await capture.start(onFailure: reportFailure)
         guard captureGeneration == generation else {
             try? await capture.stop()
             throw CancellationError()
@@ -121,10 +128,11 @@ actor RealtimeTranslationService: LiveTranslating {
         loopTask = Task { [weak self] in
             try await self?.runLoop(
                 configuration: configuration, sampleStore: sampleStore,
-                engine: engine, qwenContainer: qwen,
-                onTextModelProgress: onTextModelProgress, onUpdate: onUpdate
+                engine: engine, qwenContainer: qwen, archive: archive,
+                onTextModelProgress: onTextModelProgress, onUpdate: onUpdate, reportFailure: reportFailure
             )
         }
+        return archive
     }
 
     func stop() async throws -> String? {
@@ -154,20 +162,46 @@ actor RealtimeTranslationService: LiveTranslating {
         sampleStore: LiveAudioSampleStore,
         engine: SpeechEngine,
         qwenContainer: ModelContainer?,
+        archive: TranscriptArchive,
         onTextModelProgress: @Sendable (ModelAvailability.State) -> Void,
-        onUpdate: @MainActor @Sendable (LiveTranslationUpdate) -> Void
+        onUpdate: @MainActor @Sendable (LiveTranslationUpdate) -> Void,
+        reportFailure: @Sendable (AppFailure) -> Void
     ) async throws -> String? {
         var lastBufferSize = 0
         var lastConfirmedSegmentEndSeconds: Float = 0
         var confirmedText = ""
         var translation = LiveTranscriptTranslation()
         var lastUpdate: LiveTranslationUpdate?
+        var consecutiveDecodeFailures = 0
         let translate: ((String) async throws -> String)? = qwenContainer.map { container in
             { source in
                 try await translateText(
                     modelContainer: container, inputText: source, targetLanguage: configuration.targetLanguage
                 ) { DiagnosticTrace.write($0) }
             }
+        }
+
+        func checkpoint(_ transcript: String) async throws {
+            do {
+                try archive.saveTranscript(transcript)
+            } catch {
+                await onUpdate(.init(transcriptText: transcript, translatedText: "", isFinal: false))
+                throw error
+            }
+        }
+
+        func publish(_ update: LiveTranslationUpdate) async throws {
+            var update = update
+            if configuration.needsTextModel {
+                do {
+                    try archive.saveOutput(update.translatedText)
+                } catch {
+                    update.isFinal = false
+                    await onUpdate(update)
+                    throw error
+                }
+            }
+            await onUpdate(update)
         }
 
         while !Task.isCancelled {
@@ -186,7 +220,7 @@ actor RealtimeTranslationService: LiveTranslating {
                     }
                     try sampleStore.checkFailure()
                     final.isFinal = true
-                    await onUpdate(final)
+                    try await publish(final)
                     return final.translatedText
                 }
                 guard finished || nextBufferSeconds >= configuration.updateInterval.secondsValue else {
@@ -223,6 +257,7 @@ actor RealtimeTranslationService: LiveTranslating {
                     if !text.isEmpty {
                         if !confirmedText.isEmpty { confirmedText += " " }
                         confirmedText += text
+                        try await checkpoint(confirmedText)
                     }
                     sampleStore.discardPrefix(length)
                     lastBufferSize -= length
@@ -260,6 +295,7 @@ actor RealtimeTranslationService: LiveTranslating {
                     confirmedSeconds: Double(lastConfirmedSegmentEndSeconds),
                     overlapSeconds: 1
                 )
+                consecutiveDecodeFailures = 0
                 if trimmedSampleCount > 0 {
                     let trimmedSeconds = Float(trimmedSampleCount) / Float(LiveAudioCaptureSupport.targetSampleRate)
                     lastBufferSize = max(0, lastBufferSize - trimmedSampleCount)
@@ -272,9 +308,12 @@ actor RealtimeTranslationService: LiveTranslating {
                     continue
                 }
 
+                try await checkpoint(transcriptText)
+
                 var translatedText = transcriptText
                 var translationError: Error?
                 if let translate {
+                    await onUpdate(.init(transcriptText: transcriptText, translatedText: "", isFinal: false))
                     do {
                         translatedText = try await translation.update(
                             confirmedText: confirmedText, transcript: transcriptText, translate: translate
@@ -297,15 +336,25 @@ actor RealtimeTranslationService: LiveTranslating {
                     isFinal: finished && translationError == nil
                 )
                 lastUpdate = update
-                await onUpdate(update)
+                try await publish(update)
                 if finished {
                     if let translationError { throw translationError }
                     return translatedText
                 }
             } catch {
+                if let error = error as? AppFailure, case .transcriptSaveFailed = error {
+                    reportFailure(error)
+                    throw error
+                }
                 try sampleStore.checkFailure()
                 DiagnosticTrace.write("Realtime translation loop error: \(error.localizedDescription)")
                 if finished { throw error }
+                consecutiveDecodeFailures += 1
+                if consecutiveDecodeFailures >= 3 {
+                    let failure = AppFailure.transcriptionFailed(error.localizedDescription)
+                    reportFailure(failure)
+                    throw failure
+                }
                 lastBufferSize = 0
                 try? await Task.sleep(for: .milliseconds(250))
             }

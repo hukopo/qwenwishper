@@ -14,7 +14,7 @@ struct FloatingStatusView: View {
             .padding(.vertical, 9)
             .background(pillBackground)
             .onTapGesture {
-                if case .error = controller.status { onErrorTapped() }
+                if case .error = controller.status, controller.recordingRecovery == nil { onErrorTapped() }
             }
             .scaleEffect(x: 1, y: state.isVisible ? 1 : 0.01, anchor: .center)
             .opacity(state.isVisible ? 1 : 0)
@@ -34,13 +34,77 @@ struct FloatingStatusView: View {
 
     @ViewBuilder
     private var mainContent: some View {
-        if let resultText = state.resultText {
+        if case .error(let message) = controller.status, let recovery = controller.recordingRecovery {
+            recoveryView(recovery, message: message)
+        } else if let resultText = state.resultText {
             resultView(resultText)
         } else if controller.status == .recording {
             liveDictationView
         } else {
             pipelineContent
         }
+    }
+
+    private func recoveryView(_ recovery: RecordingRecovery, message: String) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Label(recovery.isPartial ? "Partial result" : "Saved result", systemImage: "exclamationmark.triangle.fill")
+                    .font(.headline)
+                Spacer()
+                Button("Close", action: onErrorTapped)
+            }
+            Text(message)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .lineLimit(3)
+
+            if recovery.transcript.isEmpty && recovery.output.isEmpty {
+                Text("No text was recognized before the interruption.")
+                    .frame(maxHeight: .infinity, alignment: .topLeading)
+                    .font(.callout)
+            } else {
+                VStack(alignment: .leading, spacing: 8) {
+                    if !recovery.transcript.isEmpty {
+                        recoveredText("Transcript", text: recovery.transcript)
+                    }
+                    if !recovery.output.isEmpty, recovery.output != recovery.transcript {
+                        recoveredText("Output", text: recovery.output)
+                    }
+                }
+                .frame(maxHeight: .infinity)
+            }
+
+        }
+        .padding(.horizontal, 4)
+        .padding(.vertical, 4)
+        .frame(width: 430, height: 254, alignment: .topLeading)
+        .preferredColorScheme(.dark)
+        .foregroundStyle(.white)
+    }
+
+    private func recoveredText(_ title: String, text: String) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
+            HStack {
+                Text(title).font(.caption.weight(.semibold))
+                Spacer()
+                Button("Copy Text") { copy(text) }
+                    .controlSize(.small)
+                    .accessibilityLabel("Copy \(title.lowercased())")
+            }
+            ViewThatFits(in: .vertical) {
+                Text(text)
+                    .font(.callout)
+                    .fixedSize(horizontal: false, vertical: true)
+                ScrollView {
+                    Text(text)
+                        .font(.callout)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        }
+        .padding(9)
+        .background(.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 7))
     }
 
     private var liveDictationView: some View {
@@ -86,8 +150,7 @@ struct FloatingStatusView: View {
                 .frame(width: 190, alignment: .leading)
 
             Button {
-                NSPasteboard.general.clearContents()
-                NSPasteboard.general.setString(text, forType: .string)
+                copy(text)
                 state.isCopied = true
             } label: {
                 Image(systemName: state.isCopied ? "checkmark" : "doc.on.doc")
@@ -98,6 +161,11 @@ struct FloatingStatusView: View {
             }
             .buttonStyle(.plain)
         }
+    }
+
+    private func copy(_ text: String) {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
     }
 
     @ViewBuilder
@@ -159,6 +227,9 @@ struct FloatingStatusView: View {
     }
 
     private var pillColors: (Color, Color) {
+        if case .error = controller.status, controller.recordingRecovery != nil {
+            return (.black.opacity(0.94), .red.opacity(0.8))
+        }
         if state.resultText != nil {
             return (.black.opacity(0.85), Color.white.opacity(0.35))
         }

@@ -10,6 +10,7 @@ final class AudioCaptureService: AudioCapturing {
 
     var onAudioLevel: ((Float) -> Void)?
     var onSamples: (@Sendable ([Float]) -> Void)?
+    private(set) var activeTranscriptArchive: TranscriptArchive?
 
     private let capture = MicrophoneLiveCaptureService()
     private let fileManager: FileManager
@@ -23,11 +24,15 @@ final class AudioCaptureService: AudioCapturing {
             .appendingPathComponent("QwenWhisper/Recordings", isDirectory: true)
     }
 
-    func startRecording(maxDuration: Duration, onMaxDurationReached: @escaping @Sendable () -> Void) throws {
+    func startRecording(
+        maxDuration: Duration,
+        onMaxDurationReached: @escaping @Sendable () -> Void,
+        onFailure: @escaping @Sendable (AppFailure) -> Void
+    ) throws {
         guard writer == nil else { throw AppFailure.alreadyBusy }
         try fileManager.createDirectory(at: recordingsDirectory, withIntermediateDirectories: true)
         let url = recordingsDirectory.appending(path: "\(UUID().uuidString).caf")
-        let writer = try DictationAudioWriter(url: url)
+        let writer = try DictationAudioWriter(url: url, onFailure: onFailure)
         let sendPreviewSamples = onSamples
         capture.onSamples = { samples in
             writer.append(samples)
@@ -44,11 +49,13 @@ final class AudioCaptureService: AudioCapturing {
         } catch {
             capture.onSamples = nil
             capture.onAudioLevel = nil
-            _ = try? writer.finish()
-            try? fileManager.removeItem(at: url)
+            if let recording = try? writer.finish(), recording.durationSeconds == 0 {
+                try? fileManager.removeItem(at: url)
+            }
             throw error
         }
         self.writer = writer
+        activeTranscriptArchive = TranscriptArchive.create(in: StorageService.makeTranscriptRecoveryURL())
         stopTask = Task {
             try? await Task.sleep(for: maxDuration)
             guard !Task.isCancelled else { return }
@@ -65,6 +72,7 @@ final class AudioCaptureService: AudioCapturing {
         capture.onSamples = nil
         capture.onAudioLevel = nil
         self.writer = nil
+        activeTranscriptArchive = nil
         let recording = try writer.finish()
         DiagnosticTrace.write("AudioCaptureService saved \(recording.durationSeconds)s to \(recording.url.lastPathComponent).")
         return recording
@@ -80,12 +88,14 @@ final class AudioCaptureService: AudioCapturing {
 final class DictationAudioWriter: @unchecked Sendable {
     private let queue = DispatchQueue(label: "qwenwhisper.dictation.file", qos: .userInitiated)
     private let url: URL
+    private let onFailure: (@Sendable (AppFailure) -> Void)?
     private var file: AVAudioFile?
     private var framesWritten: Int64 = 0
     private var failure: (any Error)?
 
-    init(url: URL) throws {
+    init(url: URL, onFailure: (@Sendable (AppFailure) -> Void)? = nil) throws {
         self.url = url
+        self.onFailure = onFailure
         let settings: [String: Any] = [
             AVFormatIDKey: kAudioFormatLinearPCM,
             AVSampleRateKey: LiveAudioCaptureSupport.targetSampleRate,
@@ -104,7 +114,7 @@ final class DictationAudioWriter: @unchecked Sendable {
             let frameCount = AVAudioFrameCount(samples.count)
             guard let buffer = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: frameCount),
                   let channel = buffer.floatChannelData?.pointee else {
-                self.failure = AppFailure.transcriptionFailed("Could not allocate a recording buffer.")
+                self.reportFailure("Could not allocate an audio buffer.")
                 return
             }
             buffer.frameLength = frameCount
@@ -113,9 +123,15 @@ final class DictationAudioWriter: @unchecked Sendable {
                 try file.write(from: buffer)
                 self.framesWritten += Int64(frameCount)
             } catch {
-                self.failure = error
+                self.reportFailure(error.localizedDescription)
             }
         }
+    }
+
+    private func reportFailure(_ message: String) {
+        let error = AppFailure.recordingSaveFailed(message)
+        failure = error
+        onFailure?(error)
     }
 
     func finish() throws -> AudioCaptureService.Recording {
