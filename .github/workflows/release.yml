@@ -21,6 +21,7 @@ jobs:
       - name: Run tests (incl. live transcription on a real audio file)
         env:
           RUN_MODEL_TESTS: "1"
+          DOWNLOAD_LIVE_TEST_MODEL: "1"
         run: swift test --build-system swiftbuild
 
   build-release:

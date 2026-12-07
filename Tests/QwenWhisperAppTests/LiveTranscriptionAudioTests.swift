@@ -50,15 +50,29 @@ private func normalized(_ text: String) -> String {
 
 /// Real speech using an installed model, Whisper Small by default.
 /// Run with: RUN_MODEL_TESTS=1 swift test --filter LiveTranscriptionAudio
+/// CI sets DOWNLOAD_LIVE_TEST_MODEL=1 to install the model in a temporary cache.
 @Test(.enabled(if: ProcessInfo.processInfo.environment["RUN_MODEL_TESTS"] == "1"), .timeLimit(.minutes(15)))
 func liveTranscriptionAudioShowsWordsWhileSpeakingAndEndsWithFullText() async throws {
     let fixture = URL(fileURLWithPath: #filePath)
         .deletingLastPathComponent()
         .appendingPathComponent("Fixtures/live-ru.m4a")
     let capture = try FileAudioCapture(url: fixture)
-    let service = RealtimeTranslationService(modelManager: ModelManager(), makeCapture: { _ in capture })
+    let downloadTestModel = ProcessInfo.processInfo.environment["DOWNLOAD_LIVE_TEST_MODEL"] == "1"
+    let cache = downloadTestModel
+        ? FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        : StorageService.makeModelsURL()
+    defer {
+        if downloadTestModel { try? FileManager.default.removeItem(at: cache) }
+    }
+    let modelManager = ModelManager(rootURL: cache)
+    let service = RealtimeTranslationService(modelManager: modelManager, makeCapture: { _ in capture })
     let log = UpdateLog()
     let modelID = ProcessInfo.processInfo.environment["LIVE_ASR_MODEL"] ?? AppSettings.defaults.whisperModelID
+    if downloadTestModel {
+        let plan = try await ModelDownloadPlan.review(.speech(modelID))
+        print("Downloading \(plan.request.title) (\(ModelTransfer.sizeLabel(plan.totalBytes))) into a temporary test cache.")
+        try await modelManager.installDownload(plan) { _ in }
+    }
 
     try await service.start(
         configuration: .init(
