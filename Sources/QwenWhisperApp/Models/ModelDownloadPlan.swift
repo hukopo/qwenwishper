@@ -64,14 +64,9 @@ struct ModelDownloadPlan: Sendable {
                   required.isSubset(of: fileNames) else {
                 throw AppFailure.modelDownloadFailed("This repository does not contain a compatible MLX model.")
             }
-            if let index = files.first(where: { $0.filename == "model.safetensors.index.json" }) {
-                let request = try await ModelDownload.huggingFaceRequest(index.source)
-                let (data, response) = try await URLSession.shared.data(for: request)
-                guard (response as? HTTPURLResponse)?.statusCode == 200,
-                      let weights = try? JSONDecoder().decode(ModelWeightIndex.self, from: data),
-                      weights.referencesOnlyFiles(in: fileNames) else {
-                    throw AppFailure.modelDownloadFailed("The MLX repository is missing one or more model shards.")
-                }
+            if let index = files.first(where: { $0.filename == ModelWeightIndex.filename }),
+               index.size > ModelWeightIndex.maximumBytes {
+                throw AppFailure.modelDownloadFailed("The MLX weight index exceeds 8 MB.")
             }
             return .init(request: request, files: files)
         }
@@ -86,10 +81,19 @@ struct ModelDownloadPlan: Sendable {
 }
 
 struct ModelWeightIndex: Decodable {
+    static let filename = "model.safetensors.index.json"
+    static let maximumBytes = 8_000_000
+
     let weight_map: [String: String]
 
-    func referencesOnlyFiles(in files: Set<String>) -> Bool {
-        !weight_map.isEmpty && Set(weight_map.values).isSubset(of: files)
+    static func isValid(in directory: URL, files: Set<String>) -> Bool {
+        let url = directory.appending(path: filename)
+        guard let length = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize,
+              length <= maximumBytes,
+              let data = try? Data(contentsOf: url),
+              let index = try? JSONDecoder().decode(Self.self, from: data) else { return false }
+        let weightFiles = files.filter { $0.hasSuffix(".safetensors") }
+        return !index.weight_map.isEmpty && Set(index.weight_map.values).isSubset(of: weightFiles)
     }
 }
 

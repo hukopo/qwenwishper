@@ -360,10 +360,8 @@ actor ModelManager: ModelRuntimeManaging {
             let present = Set(local.filter { fileManager.fileExists(atPath: $0.path) }.map(\.lastPathComponent))
             let required: Set<String> = ["config.json", "tokenizer.json", "tokenizer_config.json"]
             guard required.isSubset(of: present) else { return false }
-            if present.contains("model.safetensors.index.json") {
-                guard let data = try? Data(contentsOf: directory.appending(path: "model.safetensors.index.json")),
-                      let index = try? JSONDecoder().decode(ModelWeightIndex.self, from: data) else { return false }
-                return index.referencesOnlyFiles(in: present)
+            if present.contains(ModelWeightIndex.filename) {
+                return ModelWeightIndex.isValid(in: directory, files: present)
             }
             return present.contains { $0.hasSuffix(".safetensors") }
         }

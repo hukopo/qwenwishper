@@ -1,0 +1,20 @@
+sherpa-onnx-apple-arm64
+Copyright 2026 Vladimir Sitnikov
+
+This package redistributes prebuilt binaries and source from third-party
+projects.
+
+1. sherpa-onnx — https://github.com/k2-fsa/sherpa-onnx
+   Copyright Xiaomi Corporation and the sherpa-onnx contributors.
+   Licensed under the Apache License, Version 2.0.
+   - libsherpa-onnx.a inside sherpa-onnx.xcframework is taken verbatim from the
+     upstream macOS release asset.
+   - Sources/SherpaOnnx/SherpaOnnx.swift is derived from
+     swift-api-examples/SherpaOnnx.swift, with a single added line that imports
+     the SwiftPM module (@_exported import sherpa_onnx).
+
+2. ONNX Runtime — https://github.com/microsoft/onnxruntime
+   Copyright Microsoft Corporation.
+   Licensed under the MIT License.
+   - libonnxruntime.dylib inside onnxruntime.xcframework is the arm64 build
+     shipped with the sherpa-onnx release.

@@ -62,6 +62,7 @@ sign_disk_image() {
 rm -rf "$APP_DIR" "$ZIP_PATH" "$DMG_STAGING_DIR" "$DMG_PATH"
 mkdir -p "$MACOS_DIR" "$RESOURCES_DIR"
 cp "$ROOT_DIR/scripts/macos/AppIcon.icns" "$RESOURCES_DIR/"
+cp -R "$ROOT_DIR/scripts/macos/ThirdPartyLicenses" "$RESOURCES_DIR/"
 
 # Ensure mlx.metallib is available (download from PyPI if not cached).
 if [[ ! -f "$MLX_METALLIB" ]]; then
@@ -124,6 +125,7 @@ cat > "$CONTENTS_DIR/Info.plist" <<EOF
 EOF
 
 if [[ -n "$SIGNING_IDENTITY" ]]; then
+  codesign --force --sign "$SIGNING_IDENTITY" --timestamp --options runtime "$MACOS_DIR/mlx.metallib"
   codesign --force --sign "$SIGNING_IDENTITY" --timestamp --options runtime "$MACOS_DIR/libonnxruntime.dylib"
   sign_app_bundle "$APP_DIR"
   codesign --verify --deep --strict --verbose=2 "$APP_DIR"

@@ -4,6 +4,20 @@ import Testing
 @testable import QwenWhisperApp
 
 @Test
+func weightIndexRequiresDownloadedWeightFiles() throws {
+    let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let index = directory.appending(path: ModelWeightIndex.filename)
+    let shard = "model-00001-of-00001.safetensors"
+    try JSONSerialization.data(withJSONObject: ["weight_map": ["tensor": shard]]).write(to: index)
+    #expect(ModelWeightIndex.isValid(in: directory, files: [shard]))
+    #expect(!ModelWeightIndex.isValid(in: directory, files: ["config.json"]))
+    try JSONSerialization.data(withJSONObject: ["weight_map": ["tensor": "config.json"]]).write(to: index)
+    #expect(!ModelWeightIndex.isValid(in: directory, files: ["config.json", shard]))
+}
+
+@Test
 func streamingAudioBuffersFormOneCompleteRecording() throws {
     let url = FileManager.default.temporaryDirectory.appending(path: "\(UUID().uuidString).caf")
     defer { try? FileManager.default.removeItem(at: url) }

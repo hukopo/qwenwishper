@@ -42,8 +42,8 @@ xattr -cr /Applications/QwenWhisper.app
 
 | Model | Size | Notes |
 |-------|------|-------|
-| Whisper Base | ~75 MB | fastest, weaker on Russian |
-| Whisper Small (default) | ~240 MB | good balance |
+| Whisper Base | ~149 MB download | fastest, weaker on Russian |
+| Whisper Small (default) | ~489 MB download | good balance |
 | Qwen3.5 0.8B (default) | ~620 MB | fast cleanup and translation |
 | Qwen3.5 2B | ~1.7 GB | better quality, slower |
 

@@ -28,7 +28,7 @@ enum ModelDownload {
             let previousBytes = installedBytes
             let target = staging.appending(path: asset.filename)
             try fileManager.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try await FileDownload.fetch(asset.source, to: target) { written in
+            try await FileDownload.fetch(asset.source, to: target, size: asset.size) { written in
                 progress(.init(downloadedBytes: previousBytes + min(written, asset.size), totalBytes: totalBytes, currentFile: asset.filename))
             }
             guard try matches(target, size: asset.size, sha256: asset.sha256) else {
@@ -42,6 +42,11 @@ enum ModelDownload {
             }
             installedBytes += asset.size
             progress(.init(downloadedBytes: installedBytes, totalBytes: totalBytes))
+        }
+        let files = Set(plan.files.map(\.filename))
+        if case .text = plan.request, files.contains(ModelWeightIndex.filename),
+           !ModelWeightIndex.isValid(in: staging, files: files) {
+            throw AppFailure.modelDownloadFailed("The MLX weight index is invalid or references missing model shards.")
         }
         if fileManager.fileExists(atPath: directory.path) {
             _ = try fileManager.replaceItemAt(directory, withItemAt: staging)
@@ -76,23 +81,25 @@ enum ModelDownload {
 
 private final class FileDownload: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
     private let target: URL
+    private let size: Int64
     private let progress: @Sendable (Int64) -> Void
     private let continuation: CheckedContinuation<Void, any Error>
     // URLSession calls these methods on its serial delegate queue.
     private var result: Result<Void, any Error>?
     private var lastReportedBytes: Int64 = 0
 
-    private init(target: URL, progress: @escaping @Sendable (Int64) -> Void, continuation: CheckedContinuation<Void, any Error>) {
+    private init(target: URL, size: Int64, progress: @escaping @Sendable (Int64) -> Void, continuation: CheckedContinuation<Void, any Error>) {
         self.target = target
+        self.size = size
         self.progress = progress
         self.continuation = continuation
     }
 
-    static func fetch(_ url: URL, to target: URL, progress: @escaping @Sendable (Int64) -> Void) async throws {
+    static func fetch(_ url: URL, to target: URL, size: Int64, progress: @escaping @Sendable (Int64) -> Void) async throws {
         var resumeData: Data?
         for attempt in 0...2 {
             do {
-                try await download(url, resumeData: resumeData, to: target, progress: progress)
+                try await download(url, resumeData: resumeData, to: target, size: size, progress: progress)
                 return
             } catch let error as URLError where attempt < 2 && [.networkConnectionLost, .timedOut].contains(error.code) {
                 resumeData = (error as NSError).userInfo[NSURLSessionDownloadTaskResumeData] as? Data
@@ -101,10 +108,10 @@ private final class FileDownload: NSObject, URLSessionDownloadDelegate, @uncheck
         }
     }
 
-    private static func download(_ url: URL, resumeData: Data?, to target: URL, progress: @escaping @Sendable (Int64) -> Void) async throws {
+    private static func download(_ url: URL, resumeData: Data?, to target: URL, size: Int64, progress: @escaping @Sendable (Int64) -> Void) async throws {
         let request = try await ModelDownload.huggingFaceRequest(url)
         try await withCheckedThrowingContinuation { continuation in
-            let delegate = FileDownload(target: target, progress: progress, continuation: continuation)
+            let delegate = FileDownload(target: target, size: size, progress: progress, continuation: continuation)
             let session = URLSession(configuration: .ephemeral, delegate: delegate, delegateQueue: nil)
             let task = resumeData.map(session.downloadTask(withResumeData:)) ?? session.downloadTask(with: request)
             task.resume()
@@ -120,6 +127,11 @@ private final class FileDownload: NSObject, URLSessionDownloadDelegate, @uncheck
     }
 
     func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didWriteData bytesWritten: Int64, totalBytesWritten: Int64, totalBytesExpectedToWrite: Int64) {
+        if totalBytesWritten > size || totalBytesExpectedToWrite > size {
+            result = .failure(AppFailure.modelDownloadFailed("The server sent more data than listed in the download review."))
+            downloadTask.cancel()
+            return
+        }
         guard totalBytesWritten - lastReportedBytes >= 1_048_576 else { return }
         lastReportedBytes = totalBytesWritten
         progress(totalBytesWritten)
@@ -137,10 +149,12 @@ private final class FileDownload: NSObject, URLSessionDownloadDelegate, @uncheck
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: (any Error)?) {
         defer { session.finishTasksAndInvalidate() }
-        if let error {
+        if let result {
+            continuation.resume(with: result)
+        } else if let error {
             continuation.resume(throwing: error)
         } else {
-            continuation.resume(with: result ?? .failure(AppFailure.modelDownloadFailed("Download did not return a file.")))
+            continuation.resume(throwing: AppFailure.modelDownloadFailed("Download did not return a file."))
         }
     }
 }
