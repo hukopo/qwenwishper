@@ -135,8 +135,7 @@ struct FloatingStatusView: View {
     }
 
     private var dictationHeader: String {
-        if controller.microphoneHasNoSignal { return "No sound from microphone" }
-        return controller.dictationPreviewUnavailable ? "Live preview unavailable" : "Live transcript"
+        controller.microphoneSignalWarning ?? (controller.dictationPreviewUnavailable ? "Live preview unavailable" : "Live transcript")
     }
 
     private var dictationPlaceholder: String {
@@ -175,7 +174,7 @@ struct FloatingStatusView: View {
     private var pipelineContent: some View {
         switch controller.status {
         case .loadingModels, .liveCapturing, .liveTranscribing, .liveTranslating:
-            compactCapture(liveText)
+            liveCaptureView
         case .transcribing, .pasting, .rewriting:
             ProgressView()
                 .tint(.white)
@@ -197,22 +196,25 @@ struct FloatingStatusView: View {
         }
     }
 
-    private var liveText: String {
-        guard controller.latestLiveTranslationText.isEmpty else { return controller.latestLiveTranslationText }
-        if controller.microphoneHasNoSignal { return "" }
-        return controller.status == .loadingModels ? "Loading model…" : "Listening…"
-    }
-
-    private func compactCapture(_ text: String) -> some View {
-        HStack(spacing: 10) {
+    private var liveCaptureView: some View {
+        let warning = controller.microphoneSignalWarning
+        let transcript = controller.latestLiveTranslationText
+        let text = if !transcript.isEmpty {
+            transcript
+        } else if warning != nil {
+            "Check mute and the input level."
+        } else {
+            controller.status == .loadingModels ? "Loading model…" : "Listening…"
+        }
+        return HStack(spacing: 10) {
             audioBars
             VStack(alignment: .leading, spacing: 2) {
-                if controller.microphoneHasNoSignal {
-                    Text("No sound from microphone")
+                if let warning {
+                    Text(warning)
                         .fontWeight(.semibold)
                         .foregroundStyle(.orange)
                 }
-                Text(text.isEmpty ? "Check mute and the input level." : text)
+                Text(text)
                     .foregroundStyle(.white)
                     .lineLimit(controller.microphoneHasNoSignal ? 1 : 2)
                     .truncationMode(.head)
@@ -278,30 +280,29 @@ private struct DictationWaveform: View {
     @State private var history = [CGFloat](repeating: 0, count: 40)
 
     var body: some View {
-        let edgeDots = [CGFloat](repeating: 0, count: 4)
-        let levels = edgeDots + history + edgeDots
-        let silent = controller.microphoneHasNoSignal
+        let edgeDots = 4
+        let warning = controller.microphoneSignalWarning
 
         VStack(spacing: 3) {
             HStack(spacing: 5) {
-                ForEach(levels.indices, id: \.self) { index in
-                    let level = silent ? 0 : levels[index]
+                ForEach(-edgeDots ..< history.count + edgeDots, id: \.self) { index in
+                    let level = warning == nil && history.indices.contains(index) ? history[index] : 0
                     Capsule()
-                        .fill(silent ? Color.orange.opacity(0.6) : .white.opacity(level > 0 ? 0.42 : 0.24))
+                        .fill(warning == nil ? Color.white.opacity(level > 0 ? 0.42 : 0.24) : .orange.opacity(0.6))
                         .frame(width: 3, height: max(3, level * 28))
                 }
             }
             .frame(height: 28)
 
-            if silent {
-                Text("No sound from microphone")
+            if let warning {
+                Text(warning)
                     .font(.system(size: 11, weight: .medium))
                     .foregroundStyle(.orange)
             }
         }
         .frame(width: 398, height: 44)
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel(silent ? "No sound from microphone" : "Recording audio")
+        .accessibilityLabel(warning ?? "Recording audio")
         .task {
             while !Task.isCancelled {
                 history.removeFirst()

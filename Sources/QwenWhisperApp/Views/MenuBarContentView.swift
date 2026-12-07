@@ -13,7 +13,7 @@ struct MenuBarContentView: View {
                     VStack(alignment: .leading) {
                         Text("QwenWhisper")
                             .font(.headline)
-                        Text(controller.microphoneHasNoSignal ? "No sound from microphone" : controller.status.label)
+                        Text(controller.microphoneSignalWarning ?? controller.status.label)
                             .font(.caption)
                             .foregroundStyle(controller.microphoneHasNoSignal ? Color.orange : .secondary)
                     }
