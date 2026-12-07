@@ -61,6 +61,7 @@ sign_disk_image() {
 
 rm -rf "$APP_DIR" "$ZIP_PATH" "$DMG_STAGING_DIR" "$DMG_PATH"
 mkdir -p "$MACOS_DIR" "$RESOURCES_DIR"
+cp "$ROOT_DIR/scripts/macos/AppIcon.icns" "$RESOURCES_DIR/"
 
 # Ensure mlx.metallib is available (download from PyPI if not cached).
 if [[ ! -f "$MLX_METALLIB" ]]; then
@@ -102,6 +103,8 @@ cat > "$CONTENTS_DIR/Info.plist" <<EOF
   <string>6.0</string>
   <key>CFBundleName</key>
   <string>${APP_NAME}</string>
+  <key>CFBundleIconFile</key>
+  <string>AppIcon.icns</string>
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>

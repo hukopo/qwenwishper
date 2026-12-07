@@ -52,6 +52,7 @@ fi
 # Assemble a minimal app bundle in dist/
 pkill -x "$EXECUTABLE_NAME" 2>/dev/null && sleep 0.5 || true
 mkdir -p "$MACOS_DIR" "$CONTENTS_DIR/Resources"
+cp "$ROOT_DIR/scripts/macos/AppIcon.icns" "$CONTENTS_DIR/Resources/"
 cp "$BIN_DIR/$EXECUTABLE_NAME" "$MACOS_DIR/$EXECUTABLE_NAME"
 cp "$BIN_DIR/libonnxruntime.dylib" "$MACOS_DIR/"
 chmod +x "$MACOS_DIR/$EXECUTABLE_NAME"
@@ -69,6 +70,7 @@ cat > "$CONTENTS_DIR/Info.plist" <<EOF
   <key>CFBundleExecutable</key>        <string>$EXECUTABLE_NAME</string>
   <key>CFBundleIdentifier</key>        <string>$BUNDLE_ID</string>
   <key>CFBundleName</key>              <string>QwenWhisper</string>
+  <key>CFBundleIconFile</key>          <string>AppIcon.icns</string>
   <key>CFBundlePackageType</key>       <string>APPL</string>
   <key>CFBundleShortVersionString</key><string>dev</string>
   <key>LSMinimumSystemVersion</key>    <string>14.0</string>
