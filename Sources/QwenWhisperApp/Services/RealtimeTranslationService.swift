@@ -46,7 +46,7 @@ actor RealtimeTranslationService: LiveTranslating {
     private let modelManager: ModelManager
     private let makeCapture: @Sendable (AudioInputSource) -> LiveAudioCapturing
 
-    private var loopTask: Task<Void, Never>?
+    private var loopTask: Task<String?, Error>?
     private var sampleStore: LiveAudioSampleStore?
     private var capture: LiveAudioCapturing?
     private var isStarting = false
@@ -102,7 +102,7 @@ actor RealtimeTranslationService: LiveTranslating {
         self.sampleStore = sampleStore
         self.capture = capture
         loopTask = Task { [weak self] in
-            await self?.runLoop(
+            try await self?.runLoop(
                 configuration: configuration, sampleStore: sampleStore,
                 engine: engine, qwenContainer: qwen,
                 onTextModelProgress: onTextModelProgress, onUpdate: onUpdate
@@ -110,16 +110,18 @@ actor RealtimeTranslationService: LiveTranslating {
         }
     }
 
-    func stop() async {
+    func stop() async throws -> String? {
         captureGeneration += 1
         await capture?.stop()
         capture?.onSamples = nil
         capture?.onAudioLevel = nil
         capture = nil
         sampleStore?.finish()
-        await loopTask?.value
-        loopTask = nil
-        sampleStore = nil
+        defer {
+            loopTask = nil
+            sampleStore = nil
+        }
+        return try await loopTask?.value
     }
 
     private func runLoop(
@@ -129,14 +131,19 @@ actor RealtimeTranslationService: LiveTranslating {
         qwenContainer: ModelContainer?,
         onTextModelProgress: @Sendable (ModelAvailability.State) -> Void,
         onUpdate: @MainActor @Sendable (LiveTranslationUpdate) -> Void
-    ) async {
+    ) async throws -> String? {
         var lastBufferSize = 0
         var lastConfirmedSegmentEndSeconds: Float = 0
         var confirmedText = ""
         var translation = LiveTranscriptTranslation()
-        var latestTranslatedText = ""
         var lastUpdate: LiveTranslationUpdate?
-        var translationFailed = false
+        let translate: ((String) async throws -> String)? = qwenContainer.map { container in
+            { source in
+                try await translateText(
+                    modelContainer: container, inputText: source, targetLanguage: configuration.targetLanguage
+                ) { DiagnosticTrace.write($0) }
+            }
+        }
 
         while !Task.isCancelled {
             let (currentBuffer, finished) = sampleStore.snapshot()
@@ -145,11 +152,15 @@ actor RealtimeTranslationService: LiveTranslating {
                 let nextBufferSeconds = Double(nextBufferSize) / LiveAudioCaptureSupport.targetSampleRate
 
                 if finished && nextBufferSize <= 0 {
-                    if var lastUpdate {
-                        lastUpdate.isFinal = true
-                        await onUpdate(lastUpdate)
+                    guard var final = lastUpdate else { return nil }
+                    if final.translatedText.isEmpty, let translate {
+                        final.translatedText = try await translation.update(
+                            confirmedText: confirmedText, transcript: final.transcriptText, translate: translate
+                        )
                     }
-                    return
+                    final.isFinal = true
+                    await onUpdate(final)
+                    return final.translatedText
                 }
                 guard finished || nextBufferSeconds >= configuration.updateInterval.secondsValue else {
                     try await Task.sleep(for: .milliseconds(120))
@@ -229,50 +240,48 @@ actor RealtimeTranslationService: LiveTranslating {
                 }
 
                 guard !transcriptText.isEmpty else {
-                    if finished { return }
+                    if finished { return nil }
                     try await Task.sleep(for: .milliseconds(120))
                     continue
                 }
 
-                if let qwenContainer {
+                var translatedText = transcriptText
+                var translationError: Error?
+                if let translate {
                     do {
-                        latestTranslatedText = try await translation.update(confirmedText: confirmedText, transcript: transcriptText) { source in
-                            try await translateText(
-                                modelContainer: qwenContainer,
-                                inputText: source,
-                                targetLanguage: configuration.targetLanguage
-                            ) { message in
-                                DiagnosticTrace.write(message)
-                            }
-                        }
-                        if translationFailed { onTextModelProgress(.ready) }
-                        translationFailed = false
+                        translatedText = try await translation.update(
+                            confirmedText: confirmedText, transcript: transcriptText, translate: translate
+                        )
+                        if lastUpdate?.translatedText.isEmpty == true { onTextModelProgress(.ready) }
                     } catch {
                         try Task.checkCancellation()
                         DiagnosticTrace.write("Live text translation failed: \(error.localizedDescription)")
                         onTextModelProgress(.failed(error.localizedDescription))
-                        translationFailed = true
+                        translatedText = ""
+                        translationError = error
                     }
-                } else {
-                    latestTranslatedText = transcriptText
                 }
 
                 try Task.checkCancellation()
                 let update = LiveTranslationUpdate(
                     transcriptText: transcriptText,
-                    translatedText: latestTranslatedText,
-                    isFinal: finished
+                    translatedText: translatedText,
+                    isFinal: finished && translationError == nil
                 )
                 lastUpdate = update
                 await onUpdate(update)
-                if finished { return }
+                if finished {
+                    if let translationError { throw translationError }
+                    return translatedText
+                }
             } catch {
                 DiagnosticTrace.write("Realtime translation loop error: \(error.localizedDescription)")
-                if finished { return }
+                if finished { throw error }
                 lastBufferSize = 0
                 try? await Task.sleep(for: .milliseconds(250))
             }
         }
+        throw CancellationError()
     }
 
     private func transcribeCurrentBuffer(

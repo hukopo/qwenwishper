@@ -587,17 +587,25 @@ final class AppController: ObservableObject {
     private func stopLiveTranslation(pasteOnStop: Bool) async throws {
         guard isRealtimeActive, !isStoppingLiveTranslation else { return }
         isStoppingLiveTranslation = true
-        await liveTranslator.stop()
-        isStoppingLiveTranslation = false
-        isRealtimeActive = false
-        liveSessionID = nil
-        liveTextModelStatus = nil
-        audioLevel = -160
+        defer { isStoppingLiveTranslation = false }
+
+        let finalText: String?
+        do {
+            defer {
+                isRealtimeActive = false
+                liveSessionID = nil
+                liveTextModelStatus = nil
+                audioLevel = -160
+            }
+            finalText = try await liveTranslator.stop()
+        } catch {
+            liveTranslationSnapshot?.translatedText = ""
+            throw error
+        }
+
         record("Live translation stopped.", level: .info)
         if case .error = status { return }
-
-        let text = latestLiveTranslationText
-        guard pasteOnStop, !text.isEmpty else {
+        guard pasteOnStop, let text = finalText, !text.isEmpty else {
             status = .idle
             return
         }

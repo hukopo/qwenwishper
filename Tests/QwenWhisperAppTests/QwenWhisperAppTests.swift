@@ -576,10 +576,15 @@ private actor MockModelRuntime: ModelRuntimeManaging {
 }
 
 private actor MockLiveTranslator: LiveTranslating {
+    private let finalizes: Bool
     private(set) var startCallCount = 0
     private(set) var stopCallCount = 0
     private var publish: (@MainActor @Sendable (LiveTranslationUpdate) -> Void)?
     private var translates = false
+
+    init(finalizes: Bool = true) {
+        self.finalizes = finalizes
+    }
 
     func start(
         configuration: LiveTranslationConfiguration,
@@ -599,14 +604,21 @@ private actor MockLiveTranslator: LiveTranslating {
         ))
     }
 
-    func stop() async {
+    func stop() async throws -> String? {
         stopCallCount += 1
+        defer { publish = nil }
+        let transcript = "hello world and goodbye"
+        guard finalizes else {
+            await publish?(.init(transcriptText: transcript, translatedText: "привет мир", isFinal: false))
+            throw AppFailure.translationFailed("Could not translate the final words.")
+        }
+        let text = translates ? "привет, мир, и пока" : transcript
         await publish?(.init(
-            transcriptText: "hello world and goodbye",
-            translatedText: translates ? "привет, мир, и пока" : "hello world and goodbye",
+            transcriptText: transcript,
+            translatedText: text,
             isFinal: true
         ))
-        publish = nil
+        return text
     }
 }
 
@@ -663,15 +675,16 @@ func appControllerStartsAndStopsLiveTranslationWithInjectedService() async throw
 }
 
 @MainActor
-@Test
-func hotkeyInLiveModeShowsTextThenPastesItOnStop() async throws {
-    let defaults = UserDefaults(suiteName: #function)!
-    defaults.removePersistentDomain(forName: #function)
-    let liveTranslator = MockLiveTranslator()
+@Test(arguments: [true, false])
+func hotkeyPastesOnlyWhenLiveTranslationFinishes(finalizes: Bool) async throws {
+    let suite = "\(#function)-\(finalizes)"
+    let defaults = UserDefaults(suiteName: suite)!
+    defaults.removePersistentDomain(forName: suite)
+    let liveTranslator = MockLiveTranslator(finalizes: finalizes)
     let injector = MockTextInjector()
     var settings = AppSettings.defaults
     settings.hotkeyStartsLive = true
-    settings.liveTranslationTargetLanguage = .original
+    settings.liveTranslationTargetLanguage = .russian
     settings.pasteDelayMs = 0
 
     let controller = AppController(
@@ -694,10 +707,16 @@ func hotkeyInLiveModeShowsTextThenPastesItOnStop() async throws {
     await controller.handleHotkey()
     #expect(controller.isLiveTranslationActive)
     #expect(!controller.isRecordingActive)
+    #expect(controller.liveTranslationSnapshot?.translatedText == "привет мир")
 
     await controller.handleHotkey()
     #expect(!controller.isLiveTranslationActive)
-    #expect(injector.insertedTexts == ["hello world and goodbye"])
+    #expect(injector.insertedTexts == (finalizes ? ["привет, мир, и пока"] : []))
+    #expect(controller.liveTranslationSnapshot?.transcriptText == "hello world and goodbye")
+    if !finalizes {
+        #expect(controller.liveTranslationSnapshot?.translatedText == "")
+        #expect(controller.status == .error(AppFailure.translationFailed("Could not translate the final words.").localizedDescription))
+    }
 }
 
 @Test

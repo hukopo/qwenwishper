@@ -109,5 +109,5 @@ protocol LiveTranslating: Sendable {
         onUpdate: @escaping @MainActor @Sendable (LiveTranslationUpdate) -> Void
     ) async throws
 
-    func stop() async
+    func stop() async throws -> String?
 }

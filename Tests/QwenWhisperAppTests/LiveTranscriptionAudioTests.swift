@@ -79,10 +79,10 @@ func liveTranscriptionAudioShowsWordsWhileSpeakingAndEndsWithFullText() async th
     // Wait for the audio to play out, then give the loop a moment to decode the tail.
     while !capture.finished { try await Task.sleep(for: .milliseconds(200)) }
     try await Task.sleep(for: .seconds(5))
-    await service.stop()
+    let final = try #require(try await service.stop())
 
     let updates = await log.updates
-    let finalText = normalized(updates.last?.text ?? "")
+    let finalText = normalized(final)
     print("Live updates:\n" + updates.map { "  \($0.captureFinished ? "after " : "during") | \($0.text)" }.joined(separator: "\n"))
 
     #expect(updates.contains { !$0.captureFinished }, "no text was shown while the audio was still playing")
