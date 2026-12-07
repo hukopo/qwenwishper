@@ -33,6 +33,7 @@ struct LiveTranslationUpdate: Sendable, Equatable {
 
 protocol SpeechRecognizer: Sendable {
     func transcribe(audioURL: URL) async throws -> TranscriptionResultPayload
+    func transcribePreview(samples: [Float]) async throws -> String
 }
 
 protocol TextRewriter: Sendable {
@@ -45,8 +46,10 @@ protocol TextInjector: Sendable {
     func insert(text: String) throws -> InsertResult
 }
 
+@MainActor
 protocol AudioCapturing: AnyObject {
     var onAudioLevel: ((Float) -> Void)? { get set }
+    var onSamples: (@Sendable ([Float]) -> Void)? { get set }
     func startRecording(maxDuration: Duration, onMaxDurationReached: @escaping @Sendable () -> Void) throws
     func stopRecording() throws -> AudioCaptureService.Recording
     func cancelRecording()

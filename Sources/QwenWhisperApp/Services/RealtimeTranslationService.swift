@@ -164,7 +164,7 @@ actor RealtimeTranslationService: LiveTranslating {
                     while currentBuffer.count - offset >= GigaAMRecognizer.chunkSize {
                         try Task.checkCancellation()
                         let length = currentBuffer.withUnsafeBufferPointer {
-                            GigaAMRecognizer.chunkBoundary(in: .init(rebasing: $0[offset...]))
+                            LiveAudioCaptureSupport.quietChunkBoundary(in: .init(rebasing: $0[offset...]), limit: GigaAMRecognizer.chunkSize)
                         }
                         let end = offset + length
                         let text = try gigaAM.decode(Array(currentBuffer[offset..<end]))

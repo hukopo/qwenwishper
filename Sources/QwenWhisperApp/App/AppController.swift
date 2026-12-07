@@ -21,6 +21,8 @@ final class AppController: ObservableObject {
     @Published var settings: AppSettings
     @Published var status: PipelineStatus = .idle
     @Published var audioLevel: Float = -160
+    @Published private(set) var liveDictationText = ""
+    @Published private(set) var dictationPreviewUnavailable = false
     @Published var lastSnapshot: DictationSnapshot?
     @Published var modelAvailability = ModelAvailability()
     @Published private(set) var isManagingSpeechModel = false
@@ -57,6 +59,8 @@ final class AppController: ObservableObject {
 
     private var isProcessing = false
     private var isRecording = false
+    private var dictationAudio: DictationPreviewBuffer?
+    private var dictationPreviewTask: Task<Void, Never>?
     private var isRealtimeActive = false
     private var liveSessionID: UUID?
     private var hasStarted = false
@@ -208,12 +212,14 @@ final class AppController: ObservableObject {
     }
 
     func refreshPermissions(promptForAccessibility: Bool) {
+        guard !isRecording, !isProcessing, !isRealtimeActive else { return }
         Task {
+            guard !isRecording, !isProcessing, !isRealtimeActive else { return }
             status = .checkingPermissions
             microphoneAuthorized = await permissionManager.ensureMicrophoneAccess()
             screenCaptureAuthorized = promptForAccessibility ? await permissionManager.requestScreenCaptureAccess() : permissionManager.isScreenCaptureAuthorized()
             accessibilityAuthorized = permissionManager.isAccessibilityTrusted(prompt: promptForAccessibility)
-            status = .idle
+            if status == .checkingPermissions { status = .idle }
             record("Permissions refreshed.", level: .info)
         }
     }
@@ -453,16 +459,38 @@ final class AppController: ObservableObject {
 
         microphoneAuthorized = true
         accessibilityAuthorized = true
-        status = .recording
-        isRecording = true
-
+        liveDictationText = ""
+        dictationPreviewUnavailable = false
+        let audio = DictationPreviewBuffer()
+        audioCaptureService.onSamples = { audio.append($0) }
         audioCaptureService.onAudioLevel = { [weak self] level in
             self?.audioLevel = level
         }
-        try audioCaptureService.startRecording(maxDuration: .seconds(settings.maxRecordingSeconds)) { [weak self] in
-            Task { @MainActor in
-                guard let self, self.isRecording else { return }
-                await self.toggleRecording()
+        do {
+            try audioCaptureService.startRecording(maxDuration: .seconds(settings.maxRecordingSeconds)) { [weak self] in
+                Task { @MainActor in
+                    guard let self, self.dictationAudio === audio else { return }
+                    await self.toggleRecording()
+                }
+            }
+        } catch {
+            audioCaptureService.onSamples = nil
+            audioCaptureService.onAudioLevel = nil
+            throw error
+        }
+        dictationAudio = audio
+        status = .recording
+        isRecording = true
+        dictationPreviewTask = Task { [weak self, speechRecognizer] in
+            do {
+                try await audio.run(recognizer: speechRecognizer) { [weak self] text in
+                    guard let self, self.dictationAudio === audio else { return }
+                    self.liveDictationText = text
+                }
+            } catch {
+                guard let self, self.dictationAudio === audio else { return }
+                self.dictationPreviewUnavailable = true
+                self.record("Live dictation preview failed: \(error.localizedDescription)", level: .warning)
             }
         }
 
@@ -567,6 +595,12 @@ final class AppController: ObservableObject {
 
         isRecording = false
         isProcessing = true
+        dictationAudio = nil
+        let previewTask = dictationPreviewTask
+        dictationPreviewTask = nil
+        previewTask?.cancel()
+        liveDictationText = ""
+        dictationPreviewUnavailable = false
 
         defer {
             isProcessing = false
@@ -578,8 +612,13 @@ final class AppController: ObservableObject {
         }
 
         audioCaptureService.onAudioLevel = nil
+        audioCaptureService.onSamples = nil
         audioLevel = -160
-        let recording = try audioCaptureService.stopRecording()
+        status = .transcribing
+        let stoppedRecording = Result { try audioCaptureService.stopRecording() }
+        // Let a cancelled draft decode release the recognizer before the final pass.
+        await previewTask?.value
+        let recording = try stoppedRecording.get()
         record(
             "Recording finished: \(recording.url.lastPathComponent) (\(String(format: "%.2f", recording.durationSeconds))s).",
             level: .info
@@ -590,7 +629,6 @@ final class AppController: ObservableObject {
         }
 
         updateModelAvailability(.whisper, to: .processing)
-        status = .transcribing
         let speechModelID = settings.whisperModelID
         record("\(selectedSpeechModelTitle) is transcribing \(recording.url.lastPathComponent).", level: .info)
         let transcription = try await speechRecognizer.transcribe(audioURL: recording.url)

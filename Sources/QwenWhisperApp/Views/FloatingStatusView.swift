@@ -36,9 +36,45 @@ struct FloatingStatusView: View {
     private var mainContent: some View {
         if let resultText = state.resultText {
             resultView(resultText)
+        } else if controller.status == .recording {
+            liveDictationView
         } else {
             pipelineContent
         }
+    }
+
+    private var liveDictationView: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            HStack(spacing: 8) {
+                audioBars
+                Text(controller.dictationPreviewUnavailable ? "Live preview unavailable" : "Live transcript")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(.white)
+                Spacer()
+                Text(controller.selectedSpeechModelTitle)
+                    .font(.system(size: 11))
+                    .foregroundStyle(.white.opacity(0.65))
+                    .lineLimit(1)
+            }
+            if controller.liveDictationText.isEmpty {
+                Text(controller.dictationPreviewUnavailable ? "Recording audio…" : "Listening…")
+                    .font(.system(size: 14))
+                    .foregroundStyle(.white.opacity(0.65))
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            } else {
+                ScrollView {
+                    Text(controller.liveDictationText)
+                        .font(.system(size: 14))
+                        .foregroundStyle(.white)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .defaultScrollAnchor(.bottom)
+                .scrollIndicators(.hidden)
+            }
+        }
+        .padding(.horizontal, 4)
+        .padding(.vertical, 3)
+        .frame(width: 398, height: 92)
     }
 
     private func resultView(_ text: String) -> some View {
@@ -68,15 +104,7 @@ struct FloatingStatusView: View {
     private var pipelineContent: some View {
         switch controller.status {
         case .recording, .liveCapturing:
-            HStack(alignment: .bottom, spacing: 3) {
-                ForEach(0 ..< 5, id: \.self) { i in
-                    RoundedRectangle(cornerRadius: 1.5)
-                        .fill(Color.white)
-                        .frame(width: 3, height: max(3, CGFloat(barLevels[i]) * 20))
-                        .animation(.easeInOut(duration: 0.1), value: barLevels[i])
-                }
-            }
-            .frame(width: 27, height: 20)
+            audioBars
         case .transcribing, .liveTranscribing, .pasting:
             ProgressView()
                 .tint(.white)
@@ -96,6 +124,18 @@ struct FloatingStatusView: View {
             Color.clear
                 .frame(width: 18, height: 18)
         }
+    }
+
+    private var audioBars: some View {
+        HStack(alignment: .bottom, spacing: 3) {
+            ForEach(0 ..< 5, id: \.self) { i in
+                RoundedRectangle(cornerRadius: 1.5)
+                    .fill(Color.white)
+                    .frame(width: 3, height: max(3, CGFloat(barLevels[i]) * 20))
+                    .animation(.easeInOut(duration: 0.1), value: barLevels[i])
+            }
+        }
+        .frame(width: 27, height: 20)
     }
 
     private var pillBackground: some View {

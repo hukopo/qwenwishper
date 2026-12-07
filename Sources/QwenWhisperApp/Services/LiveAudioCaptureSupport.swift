@@ -3,6 +3,7 @@ import Foundation
 
 enum LiveAudioCaptureSupport {
     static let targetSampleRate = 16_000.0
+    static let transcriptionWindowFrames = Int(targetSampleRate) * 20
 
     static func makeTargetFormat() -> AVAudioFormat {
         AVAudioFormat(
@@ -19,13 +20,34 @@ enum LiveAudioCaptureSupport {
         guard rms > 0 else { return -160 }
         return max(-160, 20 * log10(rms))
     }
+
+    // Cut a full window at the quietest 100 ms boundary within its final second.
+    static func quietChunkBoundary(in samples: UnsafeBufferPointer<Float>, limit: Int) -> Int {
+        let frame = Int(targetSampleRate / 10)
+        guard samples.count >= limit, limit >= Int(targetSampleRate) else { return min(samples.count, limit) }
+        var boundary = limit
+        var lowestEnergy = Float.infinity
+        for end in stride(from: limit, to: limit - Int(targetSampleRate), by: -frame) {
+            let energy = samples[(end - frame)..<end].reduce(Float.zero) { $0 + $1 * $1 }
+            if energy < lowestEnergy {
+                lowestEnergy = energy
+                boundary = end
+            }
+        }
+        return boundary
+    }
 }
 
 final class LivePCMDownsampler {
+    private let lock = NSLock()
     private var converter: AVAudioConverter?
     private var lastInputSignature = ""
 
     func convert(_ buffer: AVAudioPCMBuffer) -> [Float] {
+        lock.withLock { convertBuffer(buffer) }
+    }
+
+    private func convertBuffer(_ buffer: AVAudioPCMBuffer) -> [Float] {
         let inputFormat = buffer.format
         if canUseBufferDirectly(inputFormat) {
             return Self.extractSamples(from: buffer)
@@ -60,7 +82,7 @@ final class LivePCMDownsampler {
         var conversionError: NSError?
         let status = converter.convert(to: outputBuffer, error: &conversionError) { _, outStatus in
             if didProvideInput {
-                outStatus.pointee = .endOfStream
+                outStatus.pointee = .noDataNow
                 return nil
             }
             didProvideInput = true
@@ -79,6 +101,25 @@ final class LivePCMDownsampler {
             return []
         @unknown default:
             return []
+        }
+    }
+
+    func finish() -> [Float] {
+        lock.withLock {
+            guard let converter else { return [] }
+            self.converter = nil
+            var tail: [Float] = []
+            while let buffer = AVAudioPCMBuffer(pcmFormat: LiveAudioCaptureSupport.makeTargetFormat(), frameCapacity: 1_024) {
+                var error: NSError?
+                let status = converter.convert(to: buffer, error: &error) { _, outStatus in
+                    outStatus.pointee = .endOfStream
+                    return nil
+                }
+                guard error == nil, status != .error else { break }
+                tail.append(contentsOf: Self.extractSamples(from: buffer))
+                if status != .haveData || buffer.frameLength == 0 { break }
+            }
+            return tail
         }
     }
 

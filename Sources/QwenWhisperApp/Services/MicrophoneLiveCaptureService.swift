@@ -6,7 +6,8 @@ final class MicrophoneLiveCaptureService: NSObject, @unchecked Sendable {
     var onSamples: (@Sendable ([Float]) -> Void)?
 
     private var engine: AVAudioEngine?
-    private let downsampler = LivePCMDownsampler()
+    private var downsampler: LivePCMDownsampler?
+    private var activeSamplesHandler: (@Sendable ([Float]) -> Void)?
 
     func start() throws {
         guard engine == nil else {
@@ -15,28 +16,42 @@ final class MicrophoneLiveCaptureService: NSObject, @unchecked Sendable {
 
         let engine = AVAudioEngine()
         let inputNode = engine.inputNode
-        let inputFormat = inputNode.inputFormat(forBus: 0)
+        let inputFormat = inputNode.outputFormat(forBus: 0)
+        guard inputFormat.sampleRate > 0, inputFormat.channelCount > 0 else {
+            throw AppFailure.transcriptionFailed("No microphone audio format is available.")
+        }
+        let downsampler = LivePCMDownsampler()
+        let onSamples = self.onSamples
+        let onAudioLevel = self.onAudioLevel
 
-        inputNode.installTap(onBus: 0, bufferSize: 2_048, format: inputFormat) { [weak self] buffer, _ in
-            self?.handleBuffer(buffer)
+        inputNode.installTap(onBus: 0, bufferSize: 2_048, format: inputFormat) { buffer, _ in
+            let samples = downsampler.convert(buffer)
+            guard !samples.isEmpty else { return }
+            onSamples?(samples)
+            onAudioLevel?(LiveAudioCaptureSupport.audioLevel(for: samples))
         }
 
         engine.prepare()
-        try engine.start()
+        do {
+            try engine.start()
+        } catch {
+            inputNode.removeTap(onBus: 0)
+            engine.stop()
+            throw error
+        }
         self.engine = engine
+        self.downsampler = downsampler
+        activeSamplesHandler = onSamples
     }
 
     func stop() {
         guard let engine else { return }
         engine.inputNode.removeTap(onBus: 0)
         engine.stop()
+        if let tail = downsampler?.finish(), !tail.isEmpty { activeSamplesHandler?(tail) }
         self.engine = nil
+        downsampler = nil
+        activeSamplesHandler = nil
     }
 
-    private func handleBuffer(_ buffer: AVAudioPCMBuffer) {
-        let samples = downsampler.convert(buffer)
-        guard !samples.isEmpty else { return }
-        onSamples?(samples)
-        onAudioLevel?(LiveAudioCaptureSupport.audioLevel(for: samples))
-    }
 }

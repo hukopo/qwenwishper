@@ -1,6 +1,38 @@
+import AVFoundation
 import Foundation
 import Testing
 @testable import QwenWhisperApp
+
+@Test
+func streamingAudioBuffersFormOneCompleteRecording() throws {
+    let url = FileManager.default.temporaryDirectory.appending(path: "\(UUID().uuidString).caf")
+    defer { try? FileManager.default.removeItem(at: url) }
+    let writer = try DictationAudioWriter(url: url)
+    let downsampler = LivePCMDownsampler()
+    let format = try #require(AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 1))
+    let buffer = try #require(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 4_800))
+    buffer.frameLength = 4_800
+    let samples = try #require(buffer.floatChannelData?.pointee)
+    samples.initialize(repeating: 0.1, count: Int(buffer.frameLength))
+
+    var convertedFrames = 0
+    for _ in 0..<10 {
+        let converted = downsampler.convert(buffer)
+        #expect(!converted.isEmpty)
+        writer.append(converted)
+        convertedFrames += converted.count
+    }
+    let tail = downsampler.finish()
+    writer.append(tail)
+    convertedFrames += tail.count
+
+    let recording = try writer.finish()
+    let file = try AVAudioFile(forReading: recording.url)
+    #expect(file.fileFormat.sampleRate == 16_000)
+    #expect(file.fileFormat.channelCount == 1)
+    #expect(file.length == Int64(convertedFrames))
+    #expect(abs(recording.durationSeconds - 1) < 0.015)
+}
 
 @Test
 func gigaAMDownloadReviewListsTheExactTransferSize() async throws {
@@ -204,10 +236,20 @@ func appControllerCompletesThePipelineWithInjectedServices() async throws {
 
     await controller.toggleRecording()
     #expect(controller.isRecordingActive)
+    controller.refreshPermissions(promptForAccessibility: false)
+    audio.onSamples?(Array(repeating: 0.1, count: 12_000))
+    let deadline = ContinuousClock.now + .seconds(2)
+    while controller.liveDictationText.isEmpty && ContinuousClock.now < deadline {
+        try await Task.sleep(for: .milliseconds(25))
+    }
+    #expect(controller.liveDictationText == "черновик")
+    #expect(controller.isRecordingActive)
+    #expect(injector.insertedTexts.isEmpty)
 
     await controller.toggleRecording()
 
     #expect(controller.status == PipelineStatus.idle)
+    #expect(controller.liveDictationText.isEmpty)
     #expect(controller.lastSnapshot?.sourceText == "привет мир")
     #expect(controller.lastSnapshot?.rewrittenText == "Привет, мир.")
     #expect(controller.lastSnapshot?.insertMethod == .accessibility)
@@ -330,6 +372,7 @@ private final class MockLaunchAtLoginService: LaunchAtLoginManaging {
 
 private final class MockAudioCaptureService: AudioCapturing {
     var onAudioLevel: ((Float) -> Void)?
+    var onSamples: (@Sendable ([Float]) -> Void)?
     private let recordingURL: URL
     private let durationSecondsValue: TimeInterval
     private(set) var startCalls = 0
@@ -362,6 +405,8 @@ private actor MockSpeechRecognizer: SpeechRecognizer {
     init(resultText: String) {
         self.resultText = resultText
     }
+
+    func transcribePreview(samples: [Float]) async throws -> String { "черновик" }
 
     func transcribe(audioURL: URL) async throws -> TranscriptionResultPayload {
         callCount += 1

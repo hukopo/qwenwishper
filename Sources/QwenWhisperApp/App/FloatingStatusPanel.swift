@@ -14,6 +14,7 @@ final class PanelState: ObservableObject {
 final class FloatingStatusPanel {
     // Fixed panel sizes — avoids relying on fittingSize before SwiftUI finishes layout.
     private static let pipelineSize = CGSize(width: 56, height: 42)
+    private static let dictationSize = CGSize(width: 438, height: 122)
     // text(190) + spacing(10) + button(20) + h-pad(24) = 244; 2-line text + v-pad = 52
     private static let resultSize = CGSize(width: 248, height: 52)
 
@@ -77,6 +78,10 @@ final class FloatingStatusPanel {
 
     private func updateForStatus(_ status: PipelineStatus) {
         currentStatus = status
+        if status == .recording, state.resultText != nil {
+            dismissResult()
+            return
+        }
         guard state.resultText == nil else { return }
         switch status {
         case .recording, .liveCapturing, .transcribing, .liveTranscribing, .rewriting, .liveTranslating, .pasting, .error:
@@ -108,7 +113,13 @@ final class FloatingStatusPanel {
 
     private func show() {
         guard let panel else { return }
-        let size = state.resultText != nil ? Self.resultSize : Self.pipelineSize
+        let size = if state.resultText != nil {
+            Self.resultSize
+        } else if currentStatus == .recording {
+            Self.dictationSize
+        } else {
+            Self.pipelineSize
+        }
         positionPanel(panel, size: size)
         if !panel.isVisible {
             state.isVisible = false

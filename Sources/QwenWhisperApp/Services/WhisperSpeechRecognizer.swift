@@ -19,4 +19,8 @@ actor WhisperSpeechRecognizer: SpeechRecognizer {
         let settings = settingsProvider()
         return try await modelManager.transcribe(audioURL: audioURL, settings: settings, progress: progress)
     }
+
+    func transcribePreview(samples: [Float]) async throws -> String {
+        try await modelManager.transcribePreview(samples: samples, settings: settingsProvider())
+    }
 }

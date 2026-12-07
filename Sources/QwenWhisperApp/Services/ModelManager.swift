@@ -36,6 +36,14 @@ final class WhisperRuntimeBox: @unchecked Sendable {
     }
 }
 
+private final class PreviewCancellation: @unchecked Sendable {
+    private let lock = NSLock()
+    private var cancelled = false
+
+    var shouldContinue: Bool { lock.withLock { !cancelled } }
+    func cancel() { lock.withLock { cancelled = true } }
+}
+
 actor ModelManager: ModelRuntimeManaging {
     private let fileManager: FileManager
     private let rootURL: URL
@@ -243,6 +251,30 @@ actor ModelManager: ModelRuntimeManaging {
             latency: startedAt.duration(to: .now),
             audioURL: audioURL
         )
+    }
+
+    func transcribePreview(samples: [Float], settings: AppSettings) async throws -> String {
+        try Task.checkCancellation()
+        if let model = GigaAMModel(rawValue: settings.whisperModelID) {
+            let recognizer = try prepareGigaAM(model) { _ in }
+            try Task.checkCancellation()
+            return try recognizer.decode(samples)
+        }
+        let whisper = try await liveWhisperRuntime(settings: settings) { _ in }
+        try Task.checkCancellation()
+        let options = DecodingOptions(
+            task: .transcribe, language: "ru", temperature: 0, temperatureFallbackCount: 0,
+            usePrefillPrompt: true, withoutTimestamps: true, noSpeechThreshold: 0.6
+        )
+        let cancellation = PreviewCancellation()
+        return try await withTaskCancellationHandler {
+            let results = try await whisper.value.transcribe(audioArray: samples, decodeOptions: options) { _ in
+                cancellation.shouldContinue
+            }
+            return TranscriptionUtilities.mergeTranscriptionResults(results).text
+        } onCancel: {
+            cancellation.cancel()
+        }
     }
 
     func removeGigaAM(_ model: GigaAMModel) throws {
