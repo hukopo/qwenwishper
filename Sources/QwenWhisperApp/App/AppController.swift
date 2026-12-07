@@ -23,15 +23,17 @@ final class AppController: ObservableObject {
     @Published var audioLevel: Float = -160
     @Published var lastSnapshot: DictationSnapshot?
     @Published var modelAvailability = ModelAvailability()
+    @Published private(set) var isManagingSpeechModel = false
+    @Published private var isStartingLiveTranslation = false
     @Published var diagnostics: [DiagnosticsEntry] = []
     @Published var microphoneAuthorized = false
     @Published var screenCaptureAuthorized = false
     @Published var accessibilityAuthorized = false
     @Published var latestWhisperText = ""
+    @Published private var transcriptModelID: String?
     @Published var latestQwenText = ""
-    @Published var latestLiveTranscriptText = ""
-    @Published var latestLiveTranslationText = ""
     @Published var liveTranslationSnapshot: LiveTranslationSnapshot?
+    @Published private(set) var liveTextModelStatus: ModelAvailability.State?
     @Published var storageSnapshot = StorageSnapshot(
         appURL: Bundle.main.bundleURL,
         appSizeBytes: 0,
@@ -56,13 +58,36 @@ final class AppController: ObservableObject {
     private var isProcessing = false
     private var isRecording = false
     private var isRealtimeActive = false
+    private var liveSessionID: UUID?
     private var hasStarted = false
     private let floatingPanel = FloatingStatusPanel()
 
     var isRecordingActive: Bool { status == .recording }
     var isLiveTranslationActive: Bool { isRealtimeActive }
-    var canToggleRecording: Bool { (!isProcessing && !isRealtimeActive) || isRecording }
-    var canToggleLiveTranslation: Bool { (!isProcessing && !isRecording) || isRealtimeActive }
+    var canEditLiveTranslationSettings: Bool { !isStartingLiveTranslation && !isRealtimeActive }
+    var selectedSpeechModelTitle: String { ModelCatalog.speechModelTitle(settings.whisperModelID) }
+    var textDownloadState: ModelAvailability.State {
+        if modelAvailability.qwen == .disabled { return modelAvailability.hasTextModelOnDisk ? .ready : .idle }
+        return modelAvailability.qwen
+    }
+    var dictationTranscriptTitle: String {
+        let model = ModelCatalog.speechModelTitle(transcriptModelID ?? settings.whisperModelID)
+        return "Transcript · \(model)"
+    }
+    var liveTranslationConfiguration: LiveTranslationConfiguration {
+        .init(
+            source: settings.liveAudioSource,
+            targetLanguage: settings.liveTranslationTargetLanguage,
+            whisperModelID: settings.whisperModelID,
+            qwenModelID: settings.qwenModelID,
+            updateInterval: .milliseconds(settings.liveTranslationIntervalMs)
+        )
+    }
+    var canToggleRecording: Bool { canManageSpeechModels || isRecording }
+    var canToggleLiveTranslation: Bool { canManageSpeechModels || isRealtimeActive }
+    var canManageSpeechModels: Bool {
+        !isProcessing && !isRecording && !isRealtimeActive && !isStartingLiveTranslation && !isManagingSpeechModel
+    }
     var diagnosticsText: String {
         diagnostics
             .map {
@@ -204,10 +229,13 @@ final class AppController: ObservableObject {
     }
 
     func clearModels() {
+        guard canManageSpeechModels else { return }
+        isManagingSpeechModel = true
         Task {
+            defer { isManagingSpeechModel = false }
             do {
                 try await modelRuntime.resetAll()
-                modelAvailability = ModelAvailability()
+                modelAvailability = await modelRuntime.cachedAvailability(settings: settings)
                 record("Model caches removed.", level: .warning)
                 refreshStorageSnapshot()
             } catch {
@@ -252,31 +280,89 @@ final class AppController: ObservableObject {
         return result.rewrittenText
     }
 
-    func retryModel(_ kind: ModelKind) {
-        let currentSettings = settings
+    func reviewModelDownload(_ kind: ModelKind) {
+        guard canManageSpeechModels else { return }
+        let request: ModelDownloadPlan.Request = kind == .whisper
+            ? .speech(settings.whisperModelID) : .text(settings.qwenModelID)
+        isManagingSpeechModel = true
+        let previousState = kind == .whisper ? modelAvailability.whisper : modelAvailability.qwen
+        updateModelAvailability(kind, to: .checkingDownload)
         Task {
-            switch kind {
-            case .whisper:
-                record("Retrying Whisper model download.", level: .info)
-                updateModelAvailability(.whisper, to: .downloading(0))
-                await modelRuntime.retryWhisper(
-                    settings: currentSettings,
-                    progress: { @Sendable [weak self] state in
-                        Task { @MainActor in self?.updateModelAvailability(.whisper, to: state) }
+            defer { isManagingSpeechModel = false }
+            do {
+                let plan = try await ModelDownloadPlan.review(request)
+                let alert = NSAlert()
+                alert.messageText = "Download \(request.title)?"
+                alert.informativeText = "Model weights \(ModelTransfer.sizeLabel(plan.weightBytes)). Download \(ModelTransfer.sizeLabel(plan.totalBytes)) (\(plan.totalBytes.formatted()) bytes).\n\nHugging Face · \(plan.repositories)\nLocal cache · ~/Library/Caches/QwenWhisper/Models"
+                let fileList = NSTextView(frame: NSRect(x: 0, y: 0, width: 365, height: 100))
+                fileList.isEditable = false
+                fileList.font = .monospacedSystemFont(ofSize: 11, weight: .regular)
+                fileList.string = plan.files.map { "\($0.filename) · \($0.size.formatted()) bytes" }.joined(separator: "\n")
+                fileList.isVerticallyResizable = true
+                fileList.autoresizingMask = [.width]
+                let scroller = NSScrollView(frame: fileList.frame)
+                scroller.hasVerticalScroller = true
+                scroller.borderType = .bezelBorder
+                scroller.documentView = fileList
+                alert.accessoryView = scroller
+                alert.addButton(withTitle: "Download \(ModelTransfer.sizeLabel(plan.totalBytes))")
+                alert.addButton(withTitle: "Cancel")
+                alert.buttons.last?.keyEquivalent = "\u{1b}"
+                NSApp.activate(ignoringOtherApps: true)
+                guard alert.runModal() == .alertFirstButtonReturn else {
+                    updateModelAvailability(kind, to: previousState)
+                    return
+                }
+                try await modelRuntime.installDownload(plan) { @Sendable [weak self] state in
+                    Task { @MainActor in
+                        guard let self, self.isManagingSpeechModel else { return }
+                        self.updateModelAvailability(kind, to: state)
                     }
-                )
-            case .qwen:
-                record("Retrying Qwen model download.", level: .info)
-                updateModelAvailability(.qwen, to: .downloading(0))
-                await modelRuntime.retryQwen(
-                    settings: currentSettings,
-                    progress: { @Sendable [weak self] state in
-                        Task { @MainActor in self?.updateModelAvailability(.qwen, to: state) }
-                    }
-                )
+                }
+                modelAvailability = await modelRuntime.cachedAvailability(settings: settings)
+                refreshStorageSnapshot()
+            } catch {
+                updateModelAvailability(kind, to: .failed(error.localizedDescription))
+                record(error.localizedDescription, level: .error)
             }
-            refreshStorageSnapshot()
         }
+    }
+
+    func selectSpeechModel(_ id: String) {
+        guard canManageSpeechModels, id != settings.whisperModelID else { return }
+        settings.whisperModelID = id
+        saveSettings()
+        modelAvailability.whisper = .idle
+        preloadWhisperInBackground()
+    }
+
+    func selectTextModel(_ id: String) {
+        guard canManageSpeechModels, id != settings.qwenModelID else { return }
+        settings.qwenModelID = id
+        saveSettings()
+        modelAvailability.hasTextModelOnDisk = false
+        modelAvailability.qwen = settings.qwenEnabled ? .idle : .disabled
+        preloadQwenInBackground()
+    }
+
+    func removeDownloadedGigaAM(_ model: GigaAMModel) {
+        guard canManageSpeechModels else { return }
+        isManagingSpeechModel = true
+        Task {
+            defer { isManagingSpeechModel = false }
+            do {
+                try await modelRuntime.removeGigaAM(model)
+                if settings.whisperModelID == model.rawValue { modelAvailability.whisper = .idle }
+                await refreshDownloadedGigaAM()
+                refreshStorageSnapshot()
+            } catch {
+                handle(error)
+            }
+        }
+    }
+
+    private func refreshDownloadedGigaAM() async {
+        modelAvailability.downloadedGigaAM = await modelRuntime.cachedAvailability(settings: settings).downloadedGigaAM
     }
 
     private func populateDefaultPromptIfNeeded() {
@@ -308,6 +394,7 @@ final class AppController: ObservableObject {
     }
 
     func toggleRecording() async {
+        guard canToggleRecording else { return }
         do {
             if isRecording {
                 record("Toggle requested: stop recording.", level: .info)
@@ -323,6 +410,7 @@ final class AppController: ObservableObject {
     }
 
     func toggleLiveTranslation() async {
+        guard canToggleLiveTranslation else { return }
         do {
             if isRealtimeActive {
                 record("Toggle requested: stop live translation.", level: .info)
@@ -340,10 +428,11 @@ final class AppController: ObservableObject {
     }
 
     private func beginRecording() async throws {
-        guard !isProcessing, !isRealtimeActive else {
-            throw AppFailure.alreadyBusy
-        }
+        guard canManageSpeechModels else { return }
+        try await modelRuntime.ensureModelsAvailable(settings: settings, needsTextModel: false)
+        guard canManageSpeechModels else { return }
         latestWhisperText = ""
+        transcriptModelID = nil
         latestQwenText = ""
         let microphoneGranted: Bool
         if microphoneAuthorized {
@@ -351,6 +440,7 @@ final class AppController: ObservableObject {
         } else {
             microphoneGranted = await permissionManager.ensureMicrophoneAccess()
         }
+        guard canManageSpeechModels else { return }
         record("Microphone access state: \(microphoneGranted).", level: .info)
         guard microphoneGranted else {
             throw AppFailure.microphoneDenied
@@ -380,15 +470,16 @@ final class AppController: ObservableObject {
     }
 
     private func startLiveTranslation() async throws {
-        guard !isRealtimeActive, !isProcessing, !isRecording else {
-            throw AppFailure.alreadyBusy
-        }
+        guard canManageSpeechModels else { return }
+        isStartingLiveTranslation = true
+        defer { isStartingLiveTranslation = false }
+        let configuration = liveTranslationConfiguration
+        let sessionID = UUID()
+        try await modelRuntime.ensureModelsAvailable(settings: settings, needsTextModel: !configuration.usesWhisperNativeTranslation)
 
-        latestLiveTranscriptText = ""
-        latestLiveTranslationText = ""
         liveTranslationSnapshot = nil
 
-        switch settings.liveAudioSource {
+        switch configuration.source {
         case .microphone:
             let microphoneGranted = microphoneAuthorized ? true : await permissionManager.ensureMicrophoneAccess()
             record("Realtime microphone access state: \(microphoneGranted).", level: .info)
@@ -406,61 +497,59 @@ final class AppController: ObservableObject {
         }
 
         isRealtimeActive = true
-        status = .liveCapturing
+        liveSessionID = sessionID
+        liveTextModelStatus = configuration.usesWhisperNativeTranslation ? nil : .idle
+        status = .loadingModels
         audioLevel = -160
-
-        let configuration = LiveTranslationConfiguration(
-            source: settings.liveAudioSource,
-            targetLanguage: settings.liveTranslationTargetLanguage,
-            whisperModelID: settings.whisperModelID,
-            qwenModelID: settings.qwenModelID,
-            updateInterval: .milliseconds(settings.liveTranslationIntervalMs)
-        )
 
         do {
             try await liveTranslator.start(
                 configuration: configuration,
                 onAudioLevel: { [weak self] level in
                     Task { @MainActor in
-                        self?.audioLevel = level
+                        guard let self, self.liveSessionID == sessionID else { return }
+                        self.audioLevel = level
+                    }
+                },
+                onTextModelProgress: { [weak self] state in
+                    Task { @MainActor in
+                        guard let self, self.liveSessionID == sessionID else { return }
+                        self.liveTextModelStatus = state
                     }
                 },
                 onUpdate: { [weak self] update in
                     Task { @MainActor in
-                        guard let self else { return }
-                        self.latestLiveTranscriptText = update.transcriptText
-                        self.latestLiveTranslationText = update.translatedText
+                        guard let self, self.liveSessionID == sessionID else { return }
                         self.liveTranslationSnapshot = .init(
+                            configuration: configuration,
                             transcriptText: update.transcriptText,
                             translatedText: update.translatedText,
                             finishedAt: Date()
                         )
 
-                        if self.settings.liveTranslationTargetLanguage.usesWhisperNativeTranslation {
-                            self.status = .liveTranscribing
-                        } else if update.translatedText != update.transcriptText {
-                            self.status = .liveTranslating
-                        } else {
-                            self.status = .liveTranscribing
-                        }
+                        self.status = .liveTranslating
                     }
                 }
             )
         } catch {
+            guard isRealtimeActive else { return }
             isRealtimeActive = false
+            liveSessionID = nil
+            liveTextModelStatus = nil
             status = .idle
             throw error
         }
 
-        record(
-            "Live translation started. source=\(settings.liveAudioSource.rawValue) target=\(settings.liveTranslationTargetLanguage.rawValue).",
-            level: .info
-        )
+        guard isRealtimeActive else { return }
+        if status == .loadingModels { status = .liveCapturing }
+        record("Live translation started from \(configuration.source.title). \(configuration.translationDescription)", level: .info)
     }
 
     private func stopLiveTranslation() async {
         guard isRealtimeActive else { return }
         isRealtimeActive = false
+        liveSessionID = nil
+        liveTextModelStatus = nil
         await liveTranslator.stop()
         audioLevel = -160
         if case .error = status {
@@ -502,15 +591,17 @@ final class AppController: ObservableObject {
 
         updateModelAvailability(.whisper, to: .processing)
         status = .transcribing
-        record("Starting transcription for \(recording.url.lastPathComponent).", level: .info)
+        let speechModelID = settings.whisperModelID
+        record("\(selectedSpeechModelTitle) is transcribing \(recording.url.lastPathComponent).", level: .info)
         let transcription = try await speechRecognizer.transcribe(audioURL: recording.url)
         updateModelAvailability(.whisper, to: .ready)
+        transcriptModelID = speechModelID
         latestWhisperText = transcription.text
         record(
             "Transcribed \(String(format: "%.2f", transcription.latency.secondsValue))s audio. textLength=\(transcription.text.count).",
             level: .info
         )
-        record("Whisper text: \(transcription.text)", level: .info)
+        record("Transcribed text: \(transcription.text)", level: .info)
 
         let finalText: String
         if settings.qwenEnabled {
@@ -536,7 +627,7 @@ final class AppController: ObservableObject {
                 finalText = transcription.text
             }
         } else {
-            // Qwen is disabled — paste Whisper text directly without rewriting.
+            // Dictation rewriting is disabled, so paste the transcription as captured.
             record("Qwen disabled, skipping rewrite.", level: .info)
             finalText = transcription.text
         }
@@ -629,8 +720,7 @@ final class AppController: ObservableObject {
 
     private func refreshCachedModelAvailability() {
         Task {
-            let availability = await modelRuntime.cachedAvailability(settings: settings)
-            modelAvailability = availability
+            await refreshDownloadedGigaAM()
         }
     }
 
@@ -655,12 +745,22 @@ final class AppController: ObservableObject {
             await modelRuntime.preloadWhisperIfCached(
                 settings: currentSettings,
                 progress: { @Sendable [weak self] state in
-                    Task { @MainActor in self?.updateModelAvailability(.whisper, to: state) }
+                    Task { @MainActor in
+                        guard let self, self.settings.whisperModelID == currentSettings.whisperModelID,
+                              !self.isManagingSpeechModel else { return }
+                        self.updateModelAvailability(.whisper, to: state)
+                    }
                 }
             )
             // Sync cached state in case preload changed availability.
             let availability = await modelRuntime.cachedAvailability(settings: currentSettings)
-            modelAvailability = availability
+            guard settings.whisperModelID == currentSettings.whisperModelID, !isManagingSpeechModel else { return }
+            if case .failed = modelAvailability.whisper {
+                modelAvailability.downloadedGigaAM = availability.downloadedGigaAM
+                return
+            }
+            modelAvailability.whisper = availability.whisper
+            modelAvailability.downloadedGigaAM = availability.downloadedGigaAM
         }
     }
 
@@ -678,7 +778,10 @@ final class AppController: ObservableObject {
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 // Only update Qwen slot to avoid overwriting Whisper preload progress.
+                guard self.settings.qwenModelID == currentSettings.qwenModelID,
+                      !self.isManagingSpeechModel else { return }
                 self.modelAvailability.qwen = availability.qwen
+                self.modelAvailability.hasTextModelOnDisk = availability.hasTextModelOnDisk
             }
         }
     }

@@ -3,6 +3,81 @@ import Testing
 @testable import QwenWhisperApp
 
 @Test
+func gigaAMDownloadReviewListsTheExactTransferSize() async throws {
+    let plan = try await ModelDownloadPlan.review(.speech(GigaAMModel.v4.rawValue))
+    #expect(plan.totalBytes == 487_692_748)
+    #expect(plan.files.count == 2)
+}
+
+@Test
+func missingGigaAMWeightsRequireAnExplicitDownload() async throws {
+    let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+    let manager = ModelManager(rootURL: root)
+    var settings = AppSettings.defaults
+    settings.whisperModelID = GigaAMModel.v4.rawValue
+    await #expect(throws: AppFailure.modelNotDownloaded(GigaAMModel.v4.preset.title)) {
+        try await manager.ensureModelsAvailable(settings: settings, needsTextModel: false)
+    }
+    await #expect(throws: AppFailure.modelNotDownloaded(GigaAMModel.v4.preset.title)) {
+        try await manager.prepareGigaAM(.v4) { _ in }
+    }
+    #expect(!FileManager.default.fileExists(atPath: root.path))
+}
+
+@Test
+func gigaAMModelsAppearAlongsideExistingWhisperPresets() {
+    let presets = ModelCatalog.speechPresets.map(\.modelID)
+    #expect(presets.contains(ModelCatalog.defaultWhisperModelID))
+    #expect(presets.contains(GigaAMModel.v3.rawValue))
+    #expect(presets.contains(GigaAMModel.v4.rawValue))
+}
+
+@Test(arguments: GigaAMModel.allCases)
+func gigaAMDescribesQwenTranslationForEveryTarget(_ model: GigaAMModel) {
+    for language in TranslationTargetLanguage.allCases {
+        let configuration = LiveTranslationConfiguration(
+            source: .microphone, targetLanguage: language, whisperModelID: model.rawValue,
+            qwenModelID: ModelCatalog.defaultQwenModelID, updateInterval: .seconds(1)
+        )
+        #expect(!configuration.usesWhisperNativeTranslation)
+        #expect(configuration.translationDescription.contains(model.preset.title))
+        #expect(configuration.translationDescription.contains("Qwen"))
+        #expect(configuration.translationDescription.contains(language.title))
+    }
+}
+
+@Test
+func removingOneGigaAMDownloadPreservesTheOtherModel() async throws {
+    let fileManager = FileManager.default
+    let root = fileManager.temporaryDirectory.appending(path: UUID().uuidString)
+    defer { try? fileManager.removeItem(at: root) }
+
+    for model in GigaAMModel.allCases {
+        let directory = root.appending(path: "gigaam").appending(path: model.rawValue)
+        try fileManager.createDirectory(at: directory, withIntermediateDirectories: true)
+        for asset in model.assets {
+            let url = directory.appending(path: asset.filename)
+            try Data().write(to: url)
+            let handle = try FileHandle(forWritingTo: url)
+            try handle.truncate(atOffset: UInt64(asset.installedSize))
+            try handle.close()
+        }
+    }
+
+    let manager = ModelManager(rootURL: root)
+    var settings = AppSettings.defaults
+    settings.whisperModelID = GigaAMModel.v3.rawValue
+    let initial = await manager.cachedAvailability(settings: settings)
+    #expect(initial.downloadedGigaAM == [.v3, .v4])
+    #expect(initial.whisper == .ready)
+
+    try await manager.removeGigaAM(.v3)
+    let remaining = await manager.cachedAvailability(settings: settings)
+    #expect(remaining.downloadedGigaAM == [.v4])
+    #expect(remaining.whisper == .idle)
+}
+
+@Test
 func sanitizeRemovesCodeFencesAndWhitespace() {
     let output = """
     ```text
@@ -325,6 +400,9 @@ private final class MockTextInjector: TextInjector, @unchecked Sendable {
 private actor MockModelRuntime: ModelRuntimeManaging {
     func resetAll() async throws {}
     func cachedAvailability(settings: AppSettings) async -> ModelAvailability { .init() }
+    func ensureModelsAvailable(settings: AppSettings, needsTextModel: Bool) async throws {}
+    func installDownload(_ plan: ModelDownloadPlan, progress: @escaping @Sendable (ModelAvailability.State) -> Void) async throws {}
+    func removeGigaAM(_ model: GigaAMModel) async throws {}
     func preloadWhisperIfCached(
         settings: AppSettings,
         progress: @escaping @Sendable (ModelAvailability.State) -> Void
@@ -335,15 +413,7 @@ private actor MockModelRuntime: ModelRuntimeManaging {
         progress: @escaping @Sendable (ModelAvailability.State) -> Void
     ) async {}
 
-    func retryWhisper(
-        settings: AppSettings,
-        progress: @escaping @Sendable (ModelAvailability.State) -> Void
-    ) async {}
 
-    func retryQwen(
-        settings: AppSettings,
-        progress: @escaping @Sendable (ModelAvailability.State) -> Void
-    ) async {}
 }
 
 private actor MockLiveTranslator: LiveTranslating {
@@ -353,13 +423,15 @@ private actor MockLiveTranslator: LiveTranslating {
     func start(
         configuration: LiveTranslationConfiguration,
         onAudioLevel: @escaping @Sendable (Float) -> Void,
+        onTextModelProgress: @escaping @Sendable (ModelAvailability.State) -> Void,
         onUpdate: @escaping @Sendable (LiveTranslationUpdate) -> Void
     ) async throws {
         startCallCount += 1
         onAudioLevel(-24)
+        if !configuration.usesWhisperNativeTranslation { onTextModelProgress(.ready) }
         onUpdate(.init(
             transcriptText: "hello world",
-            translatedText: configuration.targetLanguage.usesWhisperNativeTranslation ? "hello world" : "привет мир",
+            translatedText: configuration.usesWhisperNativeTranslation ? "hello world" : "привет мир",
             isFinal: false
         ))
     }
@@ -404,8 +476,10 @@ func appControllerStartsAndStopsLiveTranslationWithInjectedService() async throw
     await controller.toggleLiveTranslation()
 
     #expect(controller.isLiveTranslationActive)
-    #expect(controller.latestLiveTranscriptText == "hello world")
-    #expect(controller.latestLiveTranslationText == "привет мир")
+    #expect(controller.liveTranslationSnapshot?.transcriptText == "hello world")
+    #expect(controller.liveTranslationSnapshot?.translatedText == "привет мир")
+    #expect(controller.liveTranslationSnapshot?.configuration.targetLanguage == .russian)
+    #expect(controller.liveTextModelStatus == .ready)
     #expect(await liveTranslator.startCallCount == 1)
 
     await controller.toggleLiveTranslation()

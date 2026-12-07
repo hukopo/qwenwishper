@@ -16,14 +16,14 @@ struct DiagnosticsView: View {
                 }
 
                 CopyableTextSection(
-                    title: "After Whisper",
+                    title: controller.dictationTranscriptTitle,
                     text: controller.latestWhisperText,
                     font: .body,
                     minHeight: 110
                 )
 
                 CopyableTextSection(
-                    title: "After Qwen",
+                    title: "Dictation output",
                     text: controller.latestQwenText,
                     font: .body,
                     minHeight: 110

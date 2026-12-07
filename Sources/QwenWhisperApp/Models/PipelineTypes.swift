@@ -56,10 +56,6 @@ enum TranslationTargetLanguage: String, Codable, CaseIterable, Sendable, Identif
         }
     }
 
-    var promptName: String {
-        title
-    }
-
     var usesWhisperNativeTranslation: Bool {
         self == .english
     }
@@ -94,6 +90,7 @@ struct DictationSnapshot: Sendable, Equatable {
 }
 
 struct LiveTranslationSnapshot: Sendable, Equatable {
+    var configuration: LiveTranslationConfiguration
     var transcriptText: String
     var translatedText: String
     var finishedAt: Date
@@ -187,6 +184,7 @@ enum AppFailure: LocalizedError, Equatable {
     case recordingNotActive
     case liveTranslationNotActive
     case emptySpeech
+    case modelNotDownloaded(String)
     case modelDownloadFailed(String)
     case transcriptionFailed(String)
     case rewriteFailed(String)
@@ -209,6 +207,8 @@ enum AppFailure: LocalizedError, Equatable {
             "Live translation is not active."
         case .emptySpeech:
             "No speech was detected."
+        case .modelNotDownloaded(let title):
+            "\(title) is not downloaded. Open Settings → Models & Storage to review its download."
         case .modelDownloadFailed(let message):
             "Model download failed: \(message)"
         case .transcriptionFailed(let message):

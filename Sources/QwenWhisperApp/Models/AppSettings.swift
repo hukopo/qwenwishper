@@ -88,7 +88,7 @@ struct AppSettings: Codable, Equatable, Sendable {
     var liveTranslationIntervalMs: Int
     var whisperModelID: String
     var qwenModelID: String
-    /// When false the Qwen rewrite step is skipped entirely; Whisper text is pasted as-is.
+    /// Controls dictation cleanup. Live translation uses its configured translator independently.
     var qwenEnabled: Bool
     var loggingEnabled: Bool
     var promptPresets: [PromptPreset]

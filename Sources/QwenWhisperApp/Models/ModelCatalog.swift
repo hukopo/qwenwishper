@@ -8,7 +8,8 @@ struct ModelPreset: Identifiable, Equatable {
     let modelID: String
     let description: String
     let recommendedFor: String
-    let estimatedSizeLabel: String
+    let estimatedWeightBytes: Int64
+    let estimatedDownloadBytes: Int64
 
     var id: String { modelID }
 }
@@ -20,21 +21,34 @@ enum ModelCatalog {
     static let whisperPresets: [ModelPreset] = [
         ModelPreset(
             kind: .whisper,
-            title: "Base",
+            title: "Whisper Base",
             modelID: "base",
             description: "Fastest and smallest. Weaker accuracy for Russian.",
             recommendedFor: "Low-latency dictation in quiet conditions",
-            estimatedSizeLabel: "~75 MB"
+            estimatedWeightBytes: 145_665_874,
+            estimatedDownloadBytes: 149_484_585
         ),
         ModelPreset(
             kind: .whisper,
-            title: "Small (Recommended)",
+            title: "Whisper Small (Recommended)",
             modelID: "small",
             description: "Balanced speed and accuracy. Recommended for Russian dictation.",
             recommendedFor: "Everyday Russian dictation",
-            estimatedSizeLabel: "~240 MB"
+            estimatedWeightBytes: 483_964_882,
+            estimatedDownloadBytes: 489_252_581
         ),
     ]
+
+    static let speechPresets = whisperPresets + GigaAMModel.allCases.map(\.preset)
+
+    static func speechModelTitle(_ id: String) -> String {
+        speechPresets.first { $0.modelID == id }?.title ?? "Whisper (Custom)"
+    }
+
+    static func textModelTitle(_ id: String) -> String {
+        if qwenPresets.contains(where: { $0.modelID == id }) { return "Qwen" }
+        return id.split(separator: "/").last.map(String.init) ?? "Text model"
+    }
 
     static let qwenPresets: [ModelPreset] = [
         ModelPreset(
@@ -43,7 +57,8 @@ enum ModelCatalog {
             modelID: "mlx-community/Qwen3.5-0.8B-4bit",
             description: "Small and fast. Good enough for cleanup and live translation.",
             recommendedFor: "Everyday dictation and live translation",
-            estimatedSizeLabel: "~620 MB"
+            estimatedWeightBytes: 625_229_487,
+            estimatedDownloadBytes: 652_027_143
         ),
         ModelPreset(
             kind: .qwen,
@@ -51,7 +66,8 @@ enum ModelCatalog {
             modelID: "mlx-community/Qwen3.5-2B-4bit",
             description: "Better quality, a bit slower.",
             recommendedFor: "Rewrite quality over speed",
-            estimatedSizeLabel: "~1.7 GB"
+            estimatedWeightBytes: 1_722_271_785,
+            estimatedDownloadBytes: 1_749_079_691
         ),
     ]
 }

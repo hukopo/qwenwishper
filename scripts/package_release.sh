@@ -24,7 +24,6 @@ APP_DIR="$DIST_DIR/$APP_NAME.app"
 CONTENTS_DIR="$APP_DIR/Contents"
 MACOS_DIR="$CONTENTS_DIR/MacOS"
 RESOURCES_DIR="$CONTENTS_DIR/Resources"
-EXECUTABLE_SRC="$ROOT_DIR/.build/arm64-apple-macosx/release/$EXECUTABLE_NAME"
 EXECUTABLE_DST="$MACOS_DIR/$EXECUTABLE_NAME"
 ZIP_PATH="$DIST_DIR/${APP_NAME}-${VERSION}-macos-arm64.zip"
 DMG_STAGING_DIR="$DIST_DIR/${APP_NAME}-dmg-staging"
@@ -78,8 +77,10 @@ fi
 
 cd "$ROOT_DIR"
 swift build -c release
+BIN_DIR="$(swift build -c release --show-bin-path)"
 
-cp "$EXECUTABLE_SRC" "$EXECUTABLE_DST"
+cp "$BIN_DIR/$EXECUTABLE_NAME" "$EXECUTABLE_DST"
+cp "$BIN_DIR/libonnxruntime.dylib" "$MACOS_DIR/"
 chmod +x "$EXECUTABLE_DST"
 
 # Bundle the MLX Metal shaders so Qwen works without Xcode on end-user machines.
@@ -120,6 +121,7 @@ cat > "$CONTENTS_DIR/Info.plist" <<EOF
 EOF
 
 if [[ -n "$SIGNING_IDENTITY" ]]; then
+  codesign --force --sign "$SIGNING_IDENTITY" --timestamp --options runtime "$MACOS_DIR/libonnxruntime.dylib"
   sign_app_bundle "$APP_DIR"
   codesign --verify --deep --strict --verbose=2 "$APP_DIR"
   spctl --assess --type execute --verbose=2 "$APP_DIR" || true

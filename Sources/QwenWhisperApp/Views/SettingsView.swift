@@ -54,7 +54,7 @@ private struct GeneralTab: View {
                 set: { controller.settings.launchAtLogin = $0; controller.saveSettings() }
             ))
 
-            Toggle("Enable Qwen rewriting", isOn: Binding(
+            Toggle("Rewrite dictation", isOn: Binding(
                 get: { controller.settings.qwenEnabled },
                 set: { controller.settings.qwenEnabled = $0; controller.saveSettings() }
             ))
@@ -85,35 +85,48 @@ private struct GeneralTab: View {
             )
 
             Section("Live Translation") {
-                Picker("Audio source", selection: Binding(
-                    get: { controller.settings.liveAudioSource },
-                    set: { controller.settings.liveAudioSource = $0; controller.saveSettings() }
-                )) {
-                    ForEach(AudioInputSource.allCases) { source in
-                        Text(source.title).tag(source)
+                Group {
+                    Picker("Audio source", selection: Binding(
+                        get: { controller.settings.liveAudioSource },
+                        set: { controller.settings.liveAudioSource = $0; controller.saveSettings() }
+                    )) {
+                        ForEach(AudioInputSource.allCases) { source in
+                            Text(source.title).tag(source)
+                        }
                     }
-                }
 
-                Picker("Target language", selection: Binding(
-                    get: { controller.settings.liveTranslationTargetLanguage },
-                    set: { controller.settings.liveTranslationTargetLanguage = $0; controller.saveSettings() }
-                )) {
-                    ForEach(TranslationTargetLanguage.allCases) { language in
-                        Text(language.title).tag(language)
+                    Picker("Target language", selection: Binding(
+                        get: { controller.settings.liveTranslationTargetLanguage },
+                        set: { controller.settings.liveTranslationTargetLanguage = $0; controller.saveSettings() }
+                    )) {
+                        ForEach(TranslationTargetLanguage.allCases) { language in
+                            Text(language.title).tag(language)
+                        }
                     }
+
+                    Stepper(
+                        "Update interval: \(controller.settings.liveTranslationIntervalMs) ms",
+                        value: Binding(
+                            get: { controller.settings.liveTranslationIntervalMs },
+                            set: { controller.settings.liveTranslationIntervalMs = $0; controller.saveSettings() }
+                        ),
+                        in: 600...3000,
+                        step: 100
+                    )
                 }
+                .disabled(!controller.canEditLiveTranslationSettings)
 
-                Stepper(
-                    "Update interval: \(controller.settings.liveTranslationIntervalMs) ms",
-                    value: Binding(
-                        get: { controller.settings.liveTranslationIntervalMs },
-                        set: { controller.settings.liveTranslationIntervalMs = $0; controller.saveSettings() }
-                    ),
-                    in: 600...3000,
-                    step: 100
-                )
-
-                Text("Global hotkey still controls push-to-talk dictation. Realtime translation is started from the menu bar button.")
+                Text(controller.liveTranslationConfiguration.translationDescription)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                if !controller.settings.qwenEnabled && !controller.liveTranslationConfiguration.usesWhisperNativeTranslation {
+                    Text("Live translation uses the text model while dictation rewriting is off.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Text(controller.canEditLiveTranslationSettings
+                     ? "The target language applies to live translation started from the menu bar. The global shortcut toggles dictation."
+                     : "Stop the live session to change its target language.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -185,25 +198,38 @@ private struct ModelsStorageTab: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 20) {
+                Text("Review the files and size before starting a model download.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
                 ModelPickerSection(
-                    label: "Whisper Model",
-                    presets: ModelCatalog.whisperPresets,
+                    label: "Speech Recognition Model",
+                    presets: ModelCatalog.speechPresets,
                     modelID: Binding(
                         get: { controller.settings.whisperModelID },
-                        set: { controller.settings.whisperModelID = $0; controller.saveSettings() }
+                        set: { controller.selectSpeechModel($0) }
                     )
                 )
+                .disabled(!controller.canManageSpeechModels)
+
+                ModelDownloadControl(label: controller.selectedSpeechModelTitle, state: controller.modelAvailability.whisper, enabled: controller.canManageSpeechModels) {
+                    controller.reviewModelDownload(.whisper)
+                }
 
                 Divider()
 
                 ModelPickerSection(
-                    label: "Qwen Model",
+                    label: "Text Model",
                     presets: ModelCatalog.qwenPresets,
                     modelID: Binding(
                         get: { controller.settings.qwenModelID },
-                        set: { controller.settings.qwenModelID = $0; controller.saveSettings() }
+                        set: { controller.selectTextModel($0) }
                     )
                 )
+                .disabled(!controller.canManageSpeechModels)
+
+                ModelDownloadControl(label: ModelCatalog.textModelTitle(controller.settings.qwenModelID), state: controller.textDownloadState, enabled: controller.canManageSpeechModels) {
+                    controller.reviewModelDownload(.qwen)
+                }
 
                 Divider()
 
@@ -218,9 +244,10 @@ private struct ModelPickerSection: View {
     let label: String
     let presets: [ModelPreset]
     @Binding var modelID: String
+    @State private var isEditingCustomModel = false
 
     private var selectedPresetID: String {
-        presets.first(where: { $0.modelID == modelID })?.modelID ?? "custom"
+        isEditingCustomModel ? "custom" : selectedPreset?.modelID ?? "custom"
     }
 
     private var selectedPreset: ModelPreset? {
@@ -235,13 +262,14 @@ private struct ModelPickerSection: View {
             Picker(label, selection: Binding(
                 get: { selectedPresetID },
                 set: { newID in
-                    if newID != "custom" {
+                    isEditingCustomModel = newID == "custom"
+                    if !isEditingCustomModel {
                         modelID = newID
                     }
                 }
             )) {
                 ForEach(presets) { preset in
-                    Text(preset.title).tag(preset.modelID)
+                    Text("\(preset.title) · ~\(ModelTransfer.sizeLabel(preset.estimatedDownloadBytes))").tag(preset.modelID)
                 }
                 Text("Custom…").tag("custom")
             }
@@ -252,19 +280,37 @@ private struct ModelPickerSection: View {
                 TextField("Model ID", text: $modelID)
                     .textFieldStyle(.roundedBorder)
                     .font(.system(.body, design: .monospaced))
+                Text("Review the file list to see the exact size before downloading.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             } else if let preset = selectedPreset {
                 Text(preset.description)
                     .font(.callout)
                     .foregroundStyle(.secondary)
-                HStack {
-                    Text("Best for: \(preset.recommendedFor)")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    Spacer()
-                    Text(preset.estimatedSizeLabel)
-                        .font(.caption)
-                        .foregroundStyle(.tertiary)
-                }
+                Text("Weights ~\(ModelTransfer.sizeLabel(preset.estimatedWeightBytes)) · Full download ~\(ModelTransfer.sizeLabel(preset.estimatedDownloadBytes))")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+}
+
+private struct ModelDownloadControl: View {
+    let label: String
+    let state: ModelAvailability.State
+    let enabled: Bool
+    let review: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            ModelStatusRow(label: label, state: state)
+            switch state {
+            case .idle, .failed:
+                Button("Review download…", action: review).disabled(!enabled)
+            case .ready:
+                Button("Review fresh download…", action: review).disabled(!enabled)
+            default:
+                EmptyView()
             }
         }
     }
@@ -288,6 +334,17 @@ private struct StorageSection: View {
                 url: controller.storageSnapshot.modelsURL,
                 sizeBytes: controller.storageSnapshot.modelsSizeBytes
             )
+            ForEach(GigaAMModel.allCases.filter { controller.modelAvailability.downloadedGigaAM.contains($0) }, id: \.self) { model in
+                HStack {
+                    Text(model.preset.title)
+                    Spacer()
+                    Button("Remove Download", role: .destructive) {
+                        controller.removeDownloadedGigaAM(model)
+                    }
+                    .disabled(!controller.canManageSpeechModels)
+                    .accessibilityLabel("Remove \(model.preset.title) download")
+                }
+            }
             StorageRow(
                 title: "Recordings",
                 url: controller.storageSnapshot.recordingsURL,
@@ -303,6 +360,7 @@ private struct StorageSection: View {
 
             HStack(spacing: 8) {
                 Button("Clear Models", role: .destructive) { controller.clearModels() }
+                    .disabled(!controller.canManageSpeechModels)
                 Button("Clear Recordings", role: .destructive) { controller.clearRecordings() }
             }
         }

@@ -36,9 +36,6 @@ ensure_mlx_metallib() {
   echo "✓ mlx.metallib saved to .build/mlx.metallib ($(du -sh "$MLX_METALLIB_CACHE" | cut -f1))"
 }
 
-# Kill any running instance
-pkill -x "$EXECUTABLE_NAME" 2>/dev/null && sleep 0.5 || true
-
 # Ensure MLX Metal shaders are available before building the bundle.
 ensure_mlx_metallib
 
@@ -46,15 +43,17 @@ ensure_mlx_metallib
 cd "$ROOT_DIR"
 if [[ "${1:-}" == "--release" ]]; then
   swift build -c release
-  SRC="$ROOT_DIR/.build/arm64-apple-macosx/release/$EXECUTABLE_NAME"
+  BIN_DIR="$(swift build -c release --show-bin-path)"
 else
   swift build
-  SRC="$ROOT_DIR/.build/arm64-apple-macosx/debug/$EXECUTABLE_NAME"
+  BIN_DIR="$(swift build --show-bin-path)"
 fi
 
 # Assemble a minimal app bundle in dist/
+pkill -x "$EXECUTABLE_NAME" 2>/dev/null && sleep 0.5 || true
 mkdir -p "$MACOS_DIR" "$CONTENTS_DIR/Resources"
-cp "$SRC" "$MACOS_DIR/$EXECUTABLE_NAME"
+cp "$BIN_DIR/$EXECUTABLE_NAME" "$MACOS_DIR/$EXECUTABLE_NAME"
+cp "$BIN_DIR/libonnxruntime.dylib" "$MACOS_DIR/"
 chmod +x "$MACOS_DIR/$EXECUTABLE_NAME"
 
 # Copy MLX Metal shaders next to the executable so MLX can load them.
@@ -85,10 +84,12 @@ DEV_IDENTITY="QwenWhisper Dev"
 if security find-certificate -c "$DEV_IDENTITY" >/dev/null 2>&1; then
   # metallib sits in Contents/MacOS, so codesign treats it as nested code that must be signed first.
   [[ -f "$MACOS_DIR/mlx.metallib" ]] && codesign --force --sign "$DEV_IDENTITY" "$MACOS_DIR/mlx.metallib"
+  codesign --force --sign "$DEV_IDENTITY" "$MACOS_DIR/libonnxruntime.dylib"
   codesign --force --sign "$DEV_IDENTITY" --identifier "$BUNDLE_ID" "$APP_DIR"
 else
   echo "⚠ No '$DEV_IDENTITY' cert — run scripts/make-dev-cert.sh once, or permissions reset every build."
   [[ -f "$MACOS_DIR/mlx.metallib" ]] && codesign --force --sign - "$MACOS_DIR/mlx.metallib"
+  codesign --force --sign - "$MACOS_DIR/libonnxruntime.dylib"
   codesign --force --sign - "$APP_DIR"
 fi
 
