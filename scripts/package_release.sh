@@ -85,7 +85,7 @@ fi
 
 cd "$ROOT_DIR"
 # swiftbuild puts resource bundles where Contents/Resources works; native SwiftPM needs the .app root, which can't be signed.
-BUILD_FLAGS=(-c release --build-system swiftbuild)
+BUILD_FLAGS=(-c release --build-system swiftbuild --arch arm64)
 swift build "${BUILD_FLAGS[@]}"
 BIN_PATH="$(swift build "${BUILD_FLAGS[@]}" --show-bin-path)"
 
