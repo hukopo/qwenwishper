@@ -104,5 +104,7 @@ else
   codesign --force --sign - "$APP_DIR"
 fi
 
+# Invalidate the system icon cache after updating an existing bundle in place.
+touch -m "$APP_DIR"
 echo "Launching $APP_DIR …"
 open "$APP_DIR"
