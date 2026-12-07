@@ -66,9 +66,8 @@ func translateText(
     inputText: String,
     targetLanguage: TranslationTargetLanguage,
     log: @escaping @Sendable (String) -> Void
-) async throws -> RewriteResultPayload {
+) async throws -> String {
     log("MLXTextTranslator entered.")
-    let startedAt = ContinuousClock.now
 
     let prompt = """
     Translate the following transcript into \(targetLanguage.title). Output only the translation.
@@ -88,12 +87,7 @@ func translateText(
         parameters: GenerateParameters(maxTokens: outputTokenLimit(inputText), temperature: 0)
     )
 
-    let translated = try await completeModelText(stream, failure: AppFailure.translationFailed)
-    return RewriteResultPayload(
-        sourceText: inputText,
-        rewrittenText: translated,
-        latency: startedAt.duration(to: .now)
-    )
+    return try await completeModelText(stream, failure: AppFailure.translationFailed)
 }
 
 private func outputTokenLimit(_ source: String) -> Int {

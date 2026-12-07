@@ -173,20 +173,17 @@ actor ModelManager: ModelRuntimeManaging {
             defer { progress(.ready) }
             return try recognizer.transcribe(audioURL: audioURL)
         }
-        try await prepareWhisper(settings: settings, progress: progress)
-        guard let whisperKit else {
-            throw AppFailure.transcriptionFailed("WhisperKit was not initialized.")
-        }
+        let whisperKit = try await liveWhisperRuntime(settings: settings, progress: progress).value
 
         let startedAt = ContinuousClock.now
         let samples = try AudioProcessor.loadAudioAsFloatArray(fromPath: audioURL.path)
-        let chunker = VADAudioChunker(windowPadding: 0, vad: whisperKit.value.voiceActivityDetector)
+        let chunker = VADAudioChunker(windowPadding: 0, vad: whisperKit.voiceActivityDetector)
         let chunks = try await chunker.chunkAll(
             audioArray: samples,
-            maxChunkLength: whisperKit.value.featureExtractor.windowSamples ?? Constants.defaultWindowSamples,
+            maxChunkLength: whisperKit.featureExtractor.windowSamples ?? Constants.defaultWindowSamples,
             decodeOptions: nil
         )
-        let primaryOptions = DecodingOptions(
+        var options = DecodingOptions(
             task: .transcribe,
             language: "ru",
             temperature: 0,
@@ -200,79 +197,34 @@ actor ModelManager: ModelRuntimeManaging {
         )
 
         DiagnosticTrace.write("Starting Whisper transcription for \(audioURL.lastPathComponent).")
-        let primaryText = try await transcribeText(
-            whisperKit: whisperKit.value,
-            chunks: chunks,
-            options: primaryOptions,
-            label: "primary"
-        )
-
-        let fallbackText: String
-        if primaryText.isEmpty {
-            let relaxedOptions = DecodingOptions(
-                task: .transcribe,
-                language: "ru",
-                temperature: 0,
-                temperatureFallbackCount: 4,
-                usePrefillPrompt: true,
-                detectLanguage: false,
-                withoutTimestamps: true,
-                wordTimestamps: false,
-                windowClipTime: 0,
-                compressionRatioThreshold: nil,
-                logProbThreshold: nil,
-                firstTokenLogProbThreshold: nil,
-                noSpeechThreshold: nil,
-                concurrentWorkerCount: 4
-            )
-            fallbackText = try await transcribeText(
-                whisperKit: whisperKit.value,
-                chunks: chunks,
-                options: relaxedOptions,
-                label: "relaxed-ru"
-            )
-        } else {
-            fallbackText = primaryText
+        var text = try await transcribeText(whisperKit: whisperKit, chunks: chunks, options: options, label: "primary")
+        if text.isEmpty {
+            options.temperatureFallbackCount = 4
+            options.detectLanguage = false
+            options.compressionRatioThreshold = nil
+            options.logProbThreshold = nil
+            options.firstTokenLogProbThreshold = nil
+            options.noSpeechThreshold = nil
+            text = try await transcribeText(whisperKit: whisperKit, chunks: chunks, options: options, label: "relaxed-ru")
         }
 
-        let finalText: String
-        if fallbackText.isEmpty {
-            let detectOptions = DecodingOptions(
-                task: .transcribe,
-                language: nil,
-                temperature: 0,
-                temperatureFallbackCount: 4,
-                usePrefillPrompt: false,
-                detectLanguage: true,
-                withoutTimestamps: true,
-                wordTimestamps: false,
-                windowClipTime: 0,
-                compressionRatioThreshold: nil,
-                logProbThreshold: nil,
-                firstTokenLogProbThreshold: nil,
-                noSpeechThreshold: nil,
-                concurrentWorkerCount: 4
-            )
-            finalText = try await transcribeText(
-                whisperKit: whisperKit.value,
-                chunks: chunks,
-                options: detectOptions,
-                label: "detect-language"
-            )
-        } else {
-            finalText = fallbackText
+        if text.isEmpty {
+            options.language = nil
+            options.usePrefillPrompt = false
+            options.detectLanguage = true
+            text = try await transcribeText(whisperKit: whisperKit, chunks: chunks, options: options, label: "detect-language")
         }
 
-        guard !finalText.isEmpty else {
+        guard !text.isEmpty else {
             DiagnosticTrace.write("Whisper transcription produced empty text after all attempts.")
             throw AppFailure.emptySpeech
         }
 
-        let logText = finalText.replacingOccurrences(of: "\n", with: "\\n")
-        DiagnosticTrace.write("Whisper transcription succeeded. length=\(finalText.count) text=\(logText)")
+        let logText = text.replacingOccurrences(of: "\n", with: "\\n")
+        DiagnosticTrace.write("Whisper transcription succeeded. length=\(text.count) text=\(logText)")
 
         return TranscriptionResultPayload(
-            text: finalText,
+            text: text,
             latency: startedAt.duration(to: .now),
             audioURL: audioURL
         )

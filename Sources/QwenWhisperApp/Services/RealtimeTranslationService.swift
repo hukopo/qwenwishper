@@ -38,6 +38,11 @@ private final class LiveAudioSampleStore: @unchecked Sendable {
 }
 
 actor RealtimeTranslationService: LiveTranslating {
+    private enum SpeechEngine {
+        case whisper(WhisperRuntimeBox)
+        case gigaAM(GigaAMRecognizer)
+    }
+
     private let modelManager: ModelManager
     private let makeCapture: @Sendable (AudioInputSource) -> LiveAudioCapturing
 
@@ -73,14 +78,11 @@ actor RealtimeTranslationService: LiveTranslating {
         runtimeSettings.qwenModelID = configuration.qwenModelID
         runtimeSettings.qwenEnabled = configuration.needsTextModel
 
-        let whisper: WhisperRuntimeBox?
-        let gigaAM: GigaAMRecognizer?
+        let engine: SpeechEngine
         if let model = GigaAMModel(rawValue: configuration.whisperModelID) {
-            gigaAM = try await modelManager.prepareGigaAM(model) { _ in }
-            whisper = nil
+            engine = .gigaAM(try await modelManager.prepareGigaAM(model) { _ in })
         } else {
-            whisper = try await modelManager.liveWhisperRuntime(settings: runtimeSettings) { _ in }
-            gigaAM = nil
+            engine = .whisper(try await modelManager.liveWhisperRuntime(settings: runtimeSettings) { _ in })
         }
         let qwen = configuration.needsTextModel
             ? try await modelManager.prepareQwen(settings: runtimeSettings, progress: onTextModelProgress)
@@ -102,7 +104,7 @@ actor RealtimeTranslationService: LiveTranslating {
         loopTask = Task { [weak self] in
             await self?.runLoop(
                 configuration: configuration, sampleStore: sampleStore,
-                whisper: whisper, gigaAM: gigaAM, qwenContainer: qwen,
+                engine: engine, qwenContainer: qwen,
                 onTextModelProgress: onTextModelProgress, onUpdate: onUpdate
             )
         }
@@ -123,17 +125,11 @@ actor RealtimeTranslationService: LiveTranslating {
     private func runLoop(
         configuration: LiveTranslationConfiguration,
         sampleStore: LiveAudioSampleStore,
-        whisper: WhisperRuntimeBox?,
-        gigaAM: GigaAMRecognizer?,
+        engine: SpeechEngine,
         qwenContainer: ModelContainer?,
         onTextModelProgress: @Sendable (ModelAvailability.State) -> Void,
         onUpdate: @MainActor @Sendable (LiveTranslationUpdate) -> Void
     ) async {
-        guard whisper != nil || gigaAM != nil else {
-            DiagnosticTrace.write("RealtimeTranslationService missing prepared speech recognizer.")
-            return
-        }
-
         var lastBufferSize = 0
         var lastConfirmedSegmentEndSeconds: Float = 0
         var confirmedText = ""
@@ -171,10 +167,11 @@ actor RealtimeTranslationService: LiveTranslating {
                     }
                     let end = offset + length
                     let window = Array(currentBuffer[offset..<end])
-                    var text = ""
-                    if let gigaAM {
+                    let text: String
+                    switch engine {
+                    case .gigaAM(let gigaAM):
                         text = try gigaAM.decode(window)
-                    } else if let whisper {
+                    case .whisper(let whisper):
                         let result = try await transcribeCurrentBuffer(
                             whisper: whisper,
                             samples: window,
@@ -199,25 +196,26 @@ actor RealtimeTranslationService: LiveTranslating {
                 let transcriptText: String
                 if remainingAudio.isEmpty {
                     transcriptText = confirmedText
-                } else if let gigaAM {
-                    let draft = try gigaAM.decode(remainingAudio)
-                    transcriptText = "\(confirmedText) \(draft)".collapsingWhitespace()
-                } else if let whisper {
-                    let transcription = try await transcribeCurrentBuffer(
-                        whisper: whisper,
-                        samples: remainingAudio,
-                        targetLanguage: configuration.targetLanguage,
-                        lastConfirmedSegmentEndSeconds: lastConfirmedSegmentEndSeconds
-                    )
-                    (confirmedText, lastConfirmedSegmentEndSeconds, transcriptText) = mergeTranscript(
-                        segments: transcription.segments,
-                        currentConfirmedText: confirmedText,
-                        currentConfirmedSeconds: lastConfirmedSegmentEndSeconds
-                    )
-                    let decodedSeconds = Float(remainingAudio.count) / Float(LiveAudioCaptureSupport.targetSampleRate)
-                    lastConfirmedSegmentEndSeconds = min(lastConfirmedSegmentEndSeconds, decodedSeconds)
                 } else {
-                    return
+                    switch engine {
+                    case .gigaAM(let gigaAM):
+                        let draft = try gigaAM.decode(remainingAudio)
+                        transcriptText = "\(confirmedText) \(draft)".collapsingWhitespace()
+                    case .whisper(let whisper):
+                        let transcription = try await transcribeCurrentBuffer(
+                            whisper: whisper,
+                            samples: remainingAudio,
+                            targetLanguage: configuration.targetLanguage,
+                            lastConfirmedSegmentEndSeconds: lastConfirmedSegmentEndSeconds
+                        )
+                        (confirmedText, lastConfirmedSegmentEndSeconds, transcriptText) = mergeTranscript(
+                            segments: transcription.segments,
+                            currentConfirmedText: confirmedText,
+                            currentConfirmedSeconds: lastConfirmedSegmentEndSeconds
+                        )
+                        let decodedSeconds = Float(remainingAudio.count) / Float(LiveAudioCaptureSupport.targetSampleRate)
+                        lastConfirmedSegmentEndSeconds = min(lastConfirmedSegmentEndSeconds, decodedSeconds)
+                    }
                 }
 
                 let trimmedSampleCount = sampleStore.trim(
@@ -236,19 +234,16 @@ actor RealtimeTranslationService: LiveTranslating {
                     continue
                 }
 
-                if !configuration.needsTextModel {
-                    latestTranslatedText = transcriptText
-                } else if let qwenContainer {
+                if let qwenContainer {
                     do {
                         latestTranslatedText = try await translation.update(confirmedText: confirmedText, transcript: transcriptText) { source in
-                            let result = try await translateText(
+                            try await translateText(
                                 modelContainer: qwenContainer,
                                 inputText: source,
                                 targetLanguage: configuration.targetLanguage
                             ) { message in
                                 DiagnosticTrace.write(message)
                             }
-                            return result.rewrittenText
                         }
                         if translationFailed { onTextModelProgress(.ready) }
                         translationFailed = false
@@ -258,6 +253,8 @@ actor RealtimeTranslationService: LiveTranslating {
                         onTextModelProgress(.failed(error.localizedDescription))
                         translationFailed = true
                     }
+                } else {
+                    latestTranslatedText = transcriptText
                 }
 
                 try Task.checkCancellation()
@@ -308,45 +305,11 @@ actor RealtimeTranslationService: LiveTranslating {
         currentConfirmedText: String,
         currentConfirmedSeconds: Float
     ) -> (confirmedText: String, confirmedSeconds: Float, transcript: String) {
-        var confirmedText = currentConfirmedText
-        var confirmedSeconds = currentConfirmedSeconds
-
-        if segments.count > 2 {
-            let confirmedSegments = Array(segments.prefix(segments.count - 2))
-            let appendable = confirmedSegments.filter { $0.end > currentConfirmedSeconds }
-            if let lastSegment = appendable.last {
-                let appendedText = appendable
-                    .map(\.text)
-                    .joined(separator: " ")
-                    .collapsingWhitespace()
-                if !appendedText.isEmpty {
-                    confirmedText = [confirmedText, appendedText]
-                        .filter { !$0.isEmpty }
-                        .joined(separator: " ")
-                        .collapsingWhitespace()
-                }
-                confirmedSeconds = lastSegment.end
-            }
-            let draftText = segments
-                .suffix(2)
-                .map(\.text)
-                .joined(separator: " ")
-                .collapsingWhitespace()
-            let transcript = [confirmedText, draftText]
-                .filter { !$0.isEmpty }
-                .joined(separator: " ")
-                .collapsingWhitespace()
-            return (confirmedText, confirmedSeconds, transcript)
-        }
-
-        let draftText = segments
-            .map(\.text)
-            .joined(separator: " ")
-            .collapsingWhitespace()
-        let transcript = [confirmedText, draftText]
-            .filter { !$0.isEmpty }
-            .joined(separator: " ")
-            .collapsingWhitespace()
-        return (confirmedText, confirmedSeconds, transcript)
+        let completed = segments.dropLast(2).filter { $0.end > currentConfirmedSeconds }
+        let addedText = completed.map(\.text).joined(separator: " ")
+        let confirmedText = "\(currentConfirmedText) \(addedText)".collapsingWhitespace()
+        let draftText = segments.suffix(2).map(\.text).joined(separator: " ")
+        let transcript = "\(confirmedText) \(draftText)".collapsingWhitespace()
+        return (confirmedText, completed.last?.end ?? currentConfirmedSeconds, transcript)
     }
 }
