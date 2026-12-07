@@ -67,7 +67,7 @@ fi
 # SwiftBuild's Bundle.module accessor looks in Contents/Resources. Native dev
 # builds can also find the resources at their original build path.
 for bundle in "$BIN_DIR"/*.bundle(N); do
-  cp -R "$bundle" "$CONTENTS_DIR/Resources/"
+  ditto "$bundle" "$CONTENTS_DIR/Resources/$(basename "$bundle")"
   echo "✓ bundled $(basename "$bundle")"
 done
 
