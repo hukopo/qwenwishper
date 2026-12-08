@@ -5,16 +5,17 @@ struct MenuBarContentView: View {
     @Environment(\.openWindow) private var openWindow
 
     var body: some View {
+        let liveConfiguration = controller.liveTranslationConfiguration
         VStack(alignment: .leading, spacing: 12) {
             HStack {
                 HStack {
-                    Image(systemName: controller.status.systemImage)
+                    Image(systemName: controller.microphoneHasNoSignal ? "mic.slash" : controller.status.systemImage)
                     VStack(alignment: .leading) {
                         Text("QwenWhisper")
                             .font(.headline)
-                        Text(controller.status.label)
+                        Text(controller.microphoneSignalWarning ?? controller.status.label)
                             .font(.caption)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(controller.microphoneHasNoSignal ? Color.orange : .secondary)
                     }
                 }
                 Spacer()
@@ -58,23 +59,35 @@ struct MenuBarContentView: View {
 
                 Toggle("Hotkey starts live mode", isOn: Binding(
                     get: { controller.settings.hotkeyStartsLive },
-                    set: { controller.settings.hotkeyStartsLive = $0; controller.saveSettings() }
+                    set: {
+                        controller.settings.hotkeyStartsLive = $0
+                        controller.saveSettings()
+                    }
                 ))
                 .toggleStyle(.checkbox)
-                .disabled(controller.isRecordingActive || controller.isLiveTranslationActive)
+                .disabled(!controller.canManageSpeechModels)
 
-                Text("Live mode: \(controller.settings.liveAudioSource.title) -> \(controller.settings.liveTranslationTargetLanguage.title)")
+                Text("\(liveConfiguration.source.title) → \(liveConfiguration.targetLanguage.title) · \(liveConfiguration.translationEngineTitle)")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
 
-                Text("\(controller.settings.hotkey.readableName) — запись / стоп (глобально) · ⌘, — настройки · ⌘Q — выход")
+                let hotkeyMode = controller.settings.hotkeyStartsLive ? "лайв-режим" : "диктовка"
+                Text("\(controller.settings.hotkey.readableName) — \(hotkeyMode) / стоп · ⌘, — настройки · ⌘Q — выход")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
             }
 
             GroupBox("Permissions") {
                 VStack(alignment: .leading, spacing: 6) {
-                    Label(controller.microphoneAuthorized ? "Microphone granted" : "Microphone missing", systemImage: controller.microphoneAuthorized ? "checkmark.circle.fill" : "xmark.circle")
+                    if !controller.microphoneAvailable {
+                        Label("Microphone unavailable", systemImage: "mic.slash")
+                            .foregroundStyle(.orange)
+                    } else {
+                        Label(
+                            controller.microphoneAuthorized ? "Microphone access granted" : "Microphone access required",
+                            systemImage: controller.microphoneAuthorized ? "checkmark.circle.fill" : "xmark.circle"
+                        )
+                    }
                     Label(controller.screenCaptureAuthorized ? "Screen capture granted" : "Screen capture missing", systemImage: controller.screenCaptureAuthorized ? "checkmark.circle.fill" : "xmark.circle")
                     Label(controller.accessibilityAuthorized ? "Accessibility granted" : "Accessibility missing", systemImage: controller.accessibilityAuthorized ? "checkmark.circle.fill" : "xmark.circle")
                     Button("Refresh Permissions") {
@@ -87,11 +100,15 @@ struct MenuBarContentView: View {
 
             GroupBox("Models") {
                 VStack(alignment: .leading, spacing: 6) {
-                    ModelStatusRow(label: "Whisper", state: controller.modelAvailability.whisper) {
-                        controller.retryModel(.whisper)
+                    ModelStatusRow(label: controller.selectedSpeechModelTitle, state: controller.modelAvailability.whisper) {
+                        controller.reviewModelDownload(.whisper)
                     }
-                    ModelStatusRow(label: "Qwen", state: controller.modelAvailability.qwen) {
-                        controller.retryModel(.qwen)
+                    if let liveStatus = controller.liveTextModelStatus {
+                        ModelStatusRow(label: "\(liveConfiguration.translationEngineTitle) · live translation", state: liveStatus, isRewriter: true)
+                    } else if controller.settings.qwenEnabled {
+                        ModelStatusRow(label: ModelCatalog.textModelTitle(controller.settings.qwenModelID), state: controller.modelAvailability.qwen, isRewriter: true) {
+                            controller.reviewModelDownload(.qwen)
+                        }
                     }
                 }
                 .font(.caption)
@@ -100,15 +117,21 @@ struct MenuBarContentView: View {
 
             GroupBox("Texts") {
                 VStack(alignment: .leading, spacing: 10) {
-                    if !controller.latestLiveTranscriptText.isEmpty || !controller.latestLiveTranslationText.isEmpty {
-                        CopyableTextSection(title: "Live Transcript", text: controller.latestLiveTranscriptText, minHeight: 70)
-                        CopyableTextSection(title: "Live Translation", text: controller.latestLiveTranslationText, minHeight: 70)
+                    if let live = controller.liveTranslationSnapshot {
+                        let configuration = live.configuration
+                        if configuration.targetLanguage == .original || configuration.needsTextModel {
+                            CopyableTextSection(title: "Live transcript · \(configuration.speechModelTitle)", text: live.transcriptText, minHeight: 70)
+                        }
+                        if configuration.targetLanguage != .original {
+                            CopyableTextSection(
+                                title: "Live translation · \(configuration.targetLanguage.title) · \(configuration.translationEngineTitle)",
+                                text: live.translatedText, minHeight: 70
+                            )
+                        }
                     }
+                    CopyableTextSection(title: controller.dictationTranscriptTitle, text: controller.latestWhisperText, minHeight: 70)
                     if controller.settings.qwenEnabled {
-                        CopyableTextSection(title: "After Whisper", text: controller.latestWhisperText, minHeight: 70)
-                        CopyableTextSection(title: "After Qwen", text: controller.latestQwenText, minHeight: 70)
-                    } else {
-                        CopyableTextSection(title: "Transcribed text", text: controller.latestWhisperText, minHeight: 70)
+                        CopyableTextSection(title: "Dictation output", text: controller.latestQwenText, minHeight: 70)
                     }
                     if let snapshot = controller.lastSnapshot {
                         Text("Inserted via \(snapshot.insertMethod.rawValue)")
@@ -121,17 +144,21 @@ struct MenuBarContentView: View {
             CopyableTextSection(title: "Recent Logs", text: controller.diagnosticsText, font: .caption.monospaced(), minHeight: 120)
         }
         .padding(14)
-        .onAppear {
-            controller.start()
+        .task {
+            while !Task.isCancelled {
+                controller.refreshMicrophoneAvailability()
+                try? await Task.sleep(for: .seconds(1))
+            }
         }
     }
 
 }
 
-private struct ModelStatusRow: View {
+struct ModelStatusRow: View {
     let label: String
     let state: ModelAvailability.State
-    let onRetry: () -> Void
+    var isRewriter = false
+    var onRetry: (() -> Void)?
 
     /// Counts seconds elapsed while in .loading state — updated by an async task.
     @State private var loadingElapsed: Int = 0
@@ -140,23 +167,28 @@ private struct ModelStatusRow: View {
         VStack(alignment: .leading, spacing: 3) {
             HStack(spacing: 6) {
                 Text("\(label): \(stateLabel)")
-                if case .failed = state {
-                    Button("Retry") { onRetry() }
+                if (state == .idle || isFailed), let onRetry {
+                    Button("Review download…") { onRetry() }
                         .buttonStyle(.bordered)
                         .controlSize(.mini)
                 }
             }
-            if case .downloading(let fraction) = state {
-                ProgressView(value: fraction > 0 ? fraction : nil)
+            if case .downloading(let transfer) = state {
+                ProgressView(value: transfer.fraction)
                     .progressViewStyle(.linear)
-                    .frame(maxWidth: 200)
-                if label == "Qwen" {
-                    Text("Первая загрузка — модель скачивается (~0.5–2 GB). В следующий раз будет быстро.")
+                    .frame(maxWidth: 220)
+                Text("\(ModelTransfer.sizeLabel(transfer.downloadedBytes)) / \(ModelTransfer.sizeLabel(transfer.totalBytes))")
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                if let file = transfer.currentFile {
+                    Text(file)
                         .font(.caption2)
                         .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .frame(maxWidth: 200, alignment: .leading)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
                 }
+            } else if state == .checkingDownload {
+                ProgressView().controlSize(.small)
             } else if state == .loading {
                 ProgressView()
                     .progressViewStyle(.linear)
@@ -168,6 +200,10 @@ private struct ModelStatusRow: View {
                 ProgressView()
                     .progressViewStyle(.linear)
                     .frame(maxWidth: 200)
+            } else if case .failed(let message) = state {
+                Text(message)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
             }
         }
         // Async ticker: increments loadingElapsed every second while in .loading state.
@@ -185,13 +221,18 @@ private struct ModelStatusRow: View {
 
     private var isLoading: Bool { state == .loading }
 
+    private var isFailed: Bool {
+        if case .failed = state { return true }
+        return false
+    }
+
     private var stateLabel: String {
         switch state {
-        case .idle:             return "idle"
+        case .idle:             return "not downloaded"
+        case .checkingDownload: return "checking download size…"
         case .loading:          return "loading… \(loadingElapsed)s"
-        case .processing:       return label == "Whisper" ? "transcribing…" : "rewriting…"
-        case .downloading(let f):
-            return f > 0.001 ? "downloading \(Int(f * 100))%" : "downloading…"
+        case .processing:       return isRewriter ? "rewriting…" : "transcribing…"
+        case .downloading(let progress): return "downloading \(Int(progress.fraction * 100))%"
         case .ready:            return "ready"
         case .failed:           return "failed"
         case .disabled:         return "disabled"

@@ -11,18 +11,6 @@ permissions:
   contents: write
 
 jobs:
-  test:
-    if: ${{ github.event_name == 'pull_request' }}
-    runs-on: macos-26
-    steps:
-      - uses: actions/checkout@v4
-      - name: Install Metal toolchain
-        run: xcrun metal --version >/dev/null 2>&1 || xcodebuild -downloadComponent MetalToolchain
-      - name: Run tests (incl. live transcription on a real audio file)
-        env:
-          RUN_MODEL_TESTS: "1"
-        run: swift test --build-system swiftbuild
-
   build-release:
     runs-on: macos-26
     env:
@@ -30,12 +18,6 @@ jobs:
       EXECUTABLE_NAME: QwenWhisperApp
       BUNDLE_ID: com.hukopo.qwenwhisper
       SIGNING_IDENTITY: ${{ secrets.DEVELOPER_ID_APPLICATION }}
-      DEVELOPER_ID_APPLICATION_CERT_BASE64: ${{ secrets.DEVELOPER_ID_APPLICATION_CERT_BASE64 }}
-      DEVELOPER_ID_APPLICATION_CERT_PASSWORD: ${{ secrets.DEVELOPER_ID_APPLICATION_CERT_PASSWORD }}
-      BUILD_KEYCHAIN_PASSWORD: ${{ secrets.BUILD_KEYCHAIN_PASSWORD }}
-      APPLE_ID: ${{ secrets.APPLE_ID }}
-      APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
-      APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
@@ -55,14 +37,25 @@ jobs:
       - name: Install Metal toolchain
         run: xcrun metal --version >/dev/null 2>&1 || xcodebuild -downloadComponent MetalToolchain
 
-      - name: Import signing certificate
-        if: ${{ env.DEVELOPER_ID_APPLICATION_CERT_BASE64 != '' && env.DEVELOPER_ID_APPLICATION_CERT_PASSWORD != '' && env.BUILD_KEYCHAIN_PASSWORD != '' }}
+      - name: Run tests (incl. live transcription on a real audio file)
+        if: ${{ github.event_name == 'pull_request' }}
         env:
-          CERT_BASE64: ${{ env.DEVELOPER_ID_APPLICATION_CERT_BASE64 }}
-          CERT_PASSWORD: ${{ env.DEVELOPER_ID_APPLICATION_CERT_PASSWORD }}
-          KEYCHAIN_PASSWORD: ${{ env.BUILD_KEYCHAIN_PASSWORD }}
+          RUN_MODEL_TESTS: "1"
+          DOWNLOAD_LIVE_TEST_MODEL: "1"
+        run: |
+          swift test --build-system swiftbuild
+          rm -rf .build/out
+
+      - name: Import signing certificate
+        env:
+          CERT_BASE64: ${{ secrets.DEVELOPER_ID_APPLICATION_CERT_BASE64 }}
+          CERT_PASSWORD: ${{ secrets.DEVELOPER_ID_APPLICATION_CERT_PASSWORD }}
+          KEYCHAIN_PASSWORD: ${{ secrets.BUILD_KEYCHAIN_PASSWORD }}
         run: |
           set -euo pipefail
+          if [[ -z "$CERT_BASE64" || -z "$CERT_PASSWORD" || -z "$KEYCHAIN_PASSWORD" ]]; then
+            exit 0
+          fi
           KEYCHAIN_PATH="$RUNNER_TEMP/build.keychain-db"
           CERT_PATH="$RUNNER_TEMP/developer-id.p12"
           echo "$CERT_BASE64" | base64 --decode > "$CERT_PATH"
@@ -96,11 +89,17 @@ jobs:
           retention-days: 7
 
       - name: Notarize DMG
-        if: ${{ github.ref_type == 'tag' && startsWith(env.SIGNING_IDENTITY, 'Developer ID') && env.APPLE_ID != '' && env.APPLE_APP_SPECIFIC_PASSWORD != '' && env.APPLE_TEAM_ID != '' }}
+        if: ${{ github.ref_type == 'tag' && startsWith(env.SIGNING_IDENTITY, 'Developer ID') }}
         env:
           VERSION: ${{ github.ref_name }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
           set -euo pipefail
+          if [[ -z "$APPLE_ID" || -z "$APPLE_APP_SPECIFIC_PASSWORD" || -z "$APPLE_TEAM_ID" ]]; then
+            exit 0
+          fi
           VERSION_NUMBER="${VERSION#v}"
           ./scripts/notarize_release.sh "dist/QwenWhisper-${VERSION_NUMBER}-macos-arm64.dmg"
 

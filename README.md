@@ -42,8 +42,8 @@ xattr -cr /Applications/QwenWhisper.app
 
 | Model | Size | Notes |
 |-------|------|-------|
-| Whisper Base | ~75 MB | fastest, weaker on Russian |
-| Whisper Small (default) | ~240 MB | good balance |
+| Whisper Base | ~149 MB download | fastest, weaker on Russian |
+| Whisper Small (default) | ~489 MB download | good balance |
 | Qwen3.5 0.8B (default) | ~620 MB | fast cleanup and translation |
 | Qwen3.5 2B | ~1.7 GB | better quality, slower |
 
@@ -54,6 +54,7 @@ Any other WhisperKit or MLX model can be set via "Custom" in Settings. Qwen can 
 - **Nothing gets pasted**: re-grant Accessibility (see above), or raise the paste delay in Settings.
 - **No text transcribed**: check the microphone permission and the logs in the popover.
 - **System audio translation won't start**: grant Screen Recording and restart the app.
+- **A recording was interrupted**: QwenWhisper opens a panel with the text recognized so far and a copy button. The latest unfinished result reopens when you relaunch the app.
 - **First run is slow**: models are downloading. Later runs load from cache.
 
 ## Build

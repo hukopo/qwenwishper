@@ -38,14 +38,17 @@ sign_app_bundle() {
 
   # Hardened runtime + timestamp are for notarization, which needs a paid Developer ID.
   # A self-signed identity only gives the app a stable signature, so TCC grants survive updates.
-  local extra=()
+  local signing_options=()
+  local app_options=()
   if [[ "$SIGNING_IDENTITY" == "Developer ID"* ]]; then
-    extra=(--timestamp --options runtime --entitlements "$ENTITLEMENTS_PATH")
+    signing_options=(--timestamp --options runtime)
+    app_options=(--entitlements "$ENTITLEMENTS_PATH")
   fi
 
-  # metallib sits in Contents/MacOS, so codesign treats it as nested code that must be signed first.
-  codesign --force --sign "$SIGNING_IDENTITY" "$target/Contents/MacOS/mlx.metallib"
-  codesign --force --sign "$SIGNING_IDENTITY" "${extra[@]}" "$target"
+  # Sign the bundled libraries before sealing the app.
+  codesign --force --sign "$SIGNING_IDENTITY" "${signing_options[@]}" "$target/Contents/MacOS/mlx.metallib"
+  codesign --force --sign "$SIGNING_IDENTITY" "${signing_options[@]}" "$target/Contents/MacOS/libonnxruntime.dylib"
+  codesign --force --sign "$SIGNING_IDENTITY" "${signing_options[@]}" "${app_options[@]}" "$target"
 }
 
 sign_disk_image() {
@@ -55,15 +58,17 @@ sign_disk_image() {
     return 0
   fi
 
-  codesign \
-    --force \
-    --sign "$SIGNING_IDENTITY" \
-    --timestamp \
-    "$target"
+  local signing_options=()
+  if [[ "$SIGNING_IDENTITY" == "Developer ID"* ]]; then
+    signing_options=(--timestamp)
+  fi
+  codesign --force --sign "$SIGNING_IDENTITY" "${signing_options[@]}" "$target"
 }
 
 rm -rf "$APP_DIR" "$ZIP_PATH" "$DMG_STAGING_DIR" "$DMG_PATH"
 mkdir -p "$MACOS_DIR" "$RESOURCES_DIR"
+cp "$ROOT_DIR/scripts/macos/AppIcon.icns" "$RESOURCES_DIR/"
+cp -R "$ROOT_DIR/scripts/macos/ThirdPartyLicenses" "$RESOURCES_DIR/"
 
 # Ensure mlx.metallib is available (download from PyPI if not cached).
 if [[ ! -f "$MLX_METALLIB" ]]; then
@@ -80,11 +85,12 @@ fi
 
 cd "$ROOT_DIR"
 # swiftbuild puts resource bundles where Contents/Resources works; native SwiftPM needs the .app root, which can't be signed.
-BUILD_FLAGS=(-c release --build-system swiftbuild)
+BUILD_FLAGS=(-c release --build-system swiftbuild --arch arm64)
 swift build "${BUILD_FLAGS[@]}"
 BIN_PATH="$(swift build "${BUILD_FLAGS[@]}" --show-bin-path)"
 
 cp "$BIN_PATH/$EXECUTABLE_NAME" "$EXECUTABLE_DST"
+cp "$BIN_PATH/libonnxruntime.dylib" "$MACOS_DIR/"
 chmod +x "$EXECUTABLE_DST"
 
 # Bundle the MLX Metal shaders so Qwen works without Xcode on end-user machines.
@@ -130,6 +136,8 @@ cat > "$CONTENTS_DIR/Info.plist" <<EOF
   <string>6.0</string>
   <key>CFBundleName</key>
   <string>${APP_NAME}</string>
+  <key>CFBundleIconFile</key>
+  <string>AppIcon.icns</string>
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>

@@ -1,4 +1,6 @@
+import ArgmaxCore
 import CryptoKit
+import HuggingFace
 import Foundation
 import MLX
 import MLXLLM
@@ -8,12 +10,12 @@ import MLXLMCommon
 struct ModelAvailability: Sendable, Equatable {
     enum State: Sendable, Equatable {
         case idle
+        case checkingDownload
         /// Model is warming up (CoreML compilation, initial load).
         case loading
         /// Model is actively processing: Whisper is transcribing, Qwen is rewriting.
         case processing
-        /// Associated value is download fraction 0.0–1.0, or 0 if unknown.
-        case downloading(Double)
+        case downloading(ModelTransfer)
         case ready
         case failed(String)
         /// Model is intentionally disabled by the user.
@@ -22,6 +24,8 @@ struct ModelAvailability: Sendable, Equatable {
 
     var whisper: State = .idle
     var qwen: State = .idle
+    var downloadedGigaAM: Set<GigaAMModel> = []
+    var hasTextModelOnDisk = false
 }
 
 final class WhisperRuntimeBox: @unchecked Sendable {
@@ -32,14 +36,12 @@ final class WhisperRuntimeBox: @unchecked Sendable {
     }
 }
 
-private struct ModelFingerprint: Codable, Sendable, Equatable {
-    struct Entry: Codable, Sendable, Equatable {
-        var relativePath: String
-        var byteCount: Int64
-        var sha256: String
-    }
+private final class PreviewCancellation: @unchecked Sendable {
+    private let lock = NSLock()
+    private var cancelled = false
 
-    var entries: [Entry]
+    var shouldContinue: Bool { lock.withLock { !cancelled } }
+    func cancel() { lock.withLock { cancelled = true } }
 }
 
 actor ModelManager: ModelRuntimeManaging {
@@ -48,18 +50,21 @@ actor ModelManager: ModelRuntimeManaging {
     private var whisperKit: WhisperRuntimeBox?
     private var whisperPreparation: Task<Void, Error>?
     private var loadedWhisperModelID: String?
+    private var gigaAMRecognizers: [GigaAMModel: GigaAMRecognizer] = [:]
+    private var isDownloadingModel = false
     private var qwenContainer: ModelContainer?
     private var loadedQwenModelID: String?
 
-    init(fileManager: FileManager = .default) {
+    init(fileManager: FileManager = .default, rootURL: URL = StorageService.makeModelsURL()) {
         self.fileManager = fileManager
-        self.rootURL = fileManager.urls(for: .cachesDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("QwenWhisper/Models", isDirectory: true)
+        self.rootURL = rootURL
     }
 
     func resetAll() throws {
+        guard !isDownloadingModel else { throw AppFailure.alreadyBusy }
         whisperKit = nil
         loadedWhisperModelID = nil
+        gigaAMRecognizers.removeAll()
         qwenContainer = nil
         loadedQwenModelID = nil
         if fileManager.fileExists(atPath: rootURL.path) {
@@ -69,167 +74,84 @@ actor ModelManager: ModelRuntimeManaging {
 
     func cachedAvailability(settings: AppSettings) -> ModelAvailability {
         var availability = ModelAvailability()
-
-        let whisperFingerprint = rootURL.appendingPathComponent("whisper-\(safeFileName(settings.whisperModelID)).json")
-        if fileManager.fileExists(atPath: whisperFingerprint.path) || existingWhisperDirectory(settings: settings) != nil {
-            availability.whisper = .ready
-        }
-
-        if !settings.qwenEnabled {
-            availability.qwen = .disabled
-        } else if qwenContainer != nil {
-            availability.qwen = .ready
-        } else {
-            let qwenFingerprint = rootURL.appendingPathComponent("qwen-\(safeFileName(settings.qwenModelID)).json")
-            if fileManager.fileExists(atPath: qwenFingerprint.path) {
-                availability.qwen = .ready
-            }
-        }
-
+        availability.downloadedGigaAM = Set(GigaAMModel.allCases.filter { $0.isDownloaded(at: gigaAMDirectory($0)) })
+        if speechIsAvailable(settings) { availability.whisper = .ready }
+        availability.hasTextModelOnDisk = existingTextDirectory(settings.qwenModelID) != nil
+        if !settings.qwenEnabled { availability.qwen = .disabled }
+        else if availability.hasTextModelOnDisk { availability.qwen = .ready }
         return availability
     }
 
     func preloadWhisperIfCached(settings: AppSettings, progress: @escaping @Sendable (ModelAvailability.State) -> Void) async {
-        // Only warm up if there is something already on disk — never trigger a download.
-        guard existingWhisperDirectory(settings: settings) != nil
-                || fileManager.fileExists(atPath: rootURL.appendingPathComponent("whisper-\(safeFileName(settings.whisperModelID)).json").path)
-        else {
-            DiagnosticTrace.write("Whisper preload skipped — model not cached.")
-            return
+        guard speechIsAvailable(settings) else { return }
+        if let model = GigaAMModel(rawValue: settings.whisperModelID) {
+            _ = try? prepareGigaAM(model, progress: progress)
+        } else {
+            try? await prepareWhisper(settings: settings, progress: progress)
         }
-        DiagnosticTrace.write("Whisper preload started in background.")
-        try? await prepareWhisper(settings: settings, progress: progress)
     }
 
     func preloadQwenIfCached(settings: AppSettings, progress: @escaping @Sendable (ModelAvailability.State) -> Void) async {
-        // Skip if the container is already in memory.
-        guard qwenContainer == nil else {
-            DiagnosticTrace.write("Qwen preload skipped — container already in memory.")
-            return
-        }
-        // Skip if Metal shaders are missing — preloading would fail anyway.
-        guard qwenRuntimePreflightFailure() == nil else {
-            DiagnosticTrace.write("Qwen preload skipped — Metal preflight failed.")
-            return
-        }
-        // Only warm up if the model is already downloaded on disk.
-        guard existingQwenFingerprint(settings: settings) else {
-            DiagnosticTrace.write("Qwen preload skipped — model not cached on disk.")
-            return
-        }
-        DiagnosticTrace.write("Qwen preload started in background.")
+        guard qwenContainer == nil, existingTextDirectory(settings.qwenModelID) != nil else { return }
         _ = try? await prepareQwen(settings: settings, progress: progress)
     }
 
-    func retryWhisper(settings: AppSettings, progress: @escaping @Sendable (ModelAvailability.State) -> Void) async {
-        DiagnosticTrace.write("Retrying Whisper model \(settings.whisperModelID).")
-        // Clear the in-memory runtime so prepareWhisper will re-initialize.
-        whisperKit = nil
-        loadedWhisperModelID = nil
-        // Remove the model directory so WhisperKit re-downloads it from scratch.
-        if let existingDir = existingWhisperDirectory(settings: settings) {
-            try? fileManager.removeItem(at: existingDir)
-            DiagnosticTrace.write("Removed Whisper directory: \(existingDir.lastPathComponent).")
-        }
-        // Remove the fingerprint so cachedAvailability shows the model as absent.
-        let fp = rootURL.appendingPathComponent("whisper-\(safeFileName(settings.whisperModelID)).json")
-        try? fileManager.removeItem(at: fp)
-
-        do {
-            try await prepareWhisper(settings: settings, progress: progress)
-        } catch {
-            let message = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
-            DiagnosticTrace.write("Whisper retry failed: \(message)")
-            progress(.failed(message))
-        }
+    func ensureModelsAvailable(settings: AppSettings, needsTextModel: Bool) throws {
+        guard speechIsAvailable(settings) else { throw missing(.speech(settings.whisperModelID)) }
+        if needsTextModel, existingTextDirectory(settings.qwenModelID) == nil { throw missing(.text(settings.qwenModelID)) }
     }
 
-    func retryQwen(settings: AppSettings, progress: @escaping @Sendable (ModelAvailability.State) -> Void) async {
-        DiagnosticTrace.write("Retrying Qwen model \(settings.qwenModelID).")
-        // Clear the in-memory container so prepareQwen will re-initialize.
-        qwenContainer = nil
-        loadedQwenModelID = nil
-        // Remove the fingerprint so prepareQwen treats the model as not yet downloaded.
-        let fp = rootURL.appendingPathComponent("qwen-\(safeFileName(settings.qwenModelID)).json")
-        try? fileManager.removeItem(at: fp)
-
-        do {
-            _ = try await prepareQwen(settings: settings, progress: progress)
-        } catch {
-            let message = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
-            DiagnosticTrace.write("Qwen retry failed: \(message)")
-            progress(.failed(message))
+    private func speechIsAvailable(_ settings: AppSettings) -> Bool {
+        if let model = GigaAMModel(rawValue: settings.whisperModelID) {
+            return model.isDownloaded(at: gigaAMDirectory(model))
         }
+        return validatedWhisperDirectory(settings: settings) != nil
+    }
+
+    func installDownload(_ plan: ModelDownloadPlan, progress: @escaping @Sendable (ModelAvailability.State) -> Void) async throws {
+        guard !isDownloadingModel else { throw AppFailure.alreadyBusy }
+        isDownloadingModel = true
+        defer { isDownloadingModel = false }
+        progress(.downloading(.init(downloadedBytes: 0, totalBytes: plan.totalBytes)))
+        try await ModelDownload.install(plan, at: downloadDirectory(plan.request)) { progress(.downloading($0)) }
+        switch plan.request {
+        case .speech(let id):
+            if loadedWhisperModelID == id { whisperKit = nil; loadedWhisperModelID = nil }
+            if let model = GigaAMModel(rawValue: id) { gigaAMRecognizers[model] = nil }
+        case .text(let id):
+            if loadedQwenModelID == id { qwenContainer = nil; loadedQwenModelID = nil }
+        }
+        progress(.ready)
     }
 
     func prepareWhisper(settings: AppSettings, progress: @escaping @Sendable (ModelAvailability.State) -> Void) async throws {
-        // Launch preload, live start and dictation can all ask at once; share one CoreML load instead of three.
-        if let inFlight = whisperPreparation {
-            _ = try? await inFlight.value
+        while let preparation = whisperPreparation {
+            _ = try? await preparation.value
         }
-        let preparation = Task { try await self.loadWhisperIfNeeded(settings: settings, progress: progress) }
+        let preparation = Task {
+            defer { whisperPreparation = nil }
+            try await loadWhisperIfNeeded(settings: settings, progress: progress)
+        }
         whisperPreparation = preparation
         try await preparation.value
     }
 
-    private func loadWhisperIfNeeded(settings: AppSettings, progress: @escaping @Sendable (ModelAvailability.State) -> Void) async throws {
-        if loadedWhisperModelID != settings.whisperModelID {
-            whisperKit = nil
-            loadedWhisperModelID = nil
-        }
-
-        if whisperKit != nil {
-            DiagnosticTrace.write("Whisper runtime already initialized for model \(settings.whisperModelID).")
+    private func loadWhisperIfNeeded(
+        settings: AppSettings,
+        progress: @escaping @Sendable (ModelAvailability.State) -> Void
+    ) async throws {
+        let id = settings.whisperModelID
+        if whisperKit != nil, loadedWhisperModelID == id {
             progress(.ready)
             return
         }
-
-        let existingFolder = validatedWhisperDirectory(settings: settings)
-        progress(existingFolder != nil ? .loading : .downloading(0))
-        DiagnosticTrace.write("Preparing Whisper runtime for model \(settings.whisperModelID).")
-        try fileManager.createDirectory(at: rootURL, withIntermediateDirectories: true)
-        let whisperDownloadBase = rootURL.appendingPathComponent("whisper-downloads", isDirectory: true)
-
-        // Download phase (skipped if model folder already exists on disk).
-        let modelFolder: URL
-        if let existing = existingFolder {
-            modelFolder = existing
-        } else {
-            modelFolder = try await downloadWhisperModel(
-                modelID: settings.whisperModelID,
-                downloadBase: whisperDownloadBase,
-                onProgress: { fraction in progress(.downloading(fraction)) }
-            )
-        }
-
-        // Load + prewarm phase (CoreML compilation).
+        guard let folder = validatedWhisperDirectory(settings: settings),
+              let tokenizer = availableWhisperTokenizer(in: folder, id: id) else { throw missing(.speech(id)) }
         progress(.loading)
-        let whisper: WhisperRuntimeBox
-        do {
-            whisper = try await loadWhisperRuntime(modelFolder: modelFolder)
-        } catch {
-            if modelFolder == existingFolder {
-                DiagnosticTrace.write("Whisper existing cache failed to load. Removing corrupted folder and retrying download.")
-                try? fileManager.removeItem(at: modelFolder)
-                let downloadedFolder = try await downloadWhisperModel(
-                    modelID: settings.whisperModelID,
-                    downloadBase: whisperDownloadBase,
-                    onProgress: { fraction in progress(.downloading(fraction)) }
-                )
-                progress(.loading)
-                whisper = try await loadWhisperRuntime(modelFolder: downloadedFolder)
-            } else {
-                throw error
-            }
-        }
-
-        if let modelFolderFromKit = whisper.value.modelFolder {
-            try persistFingerprint(for: modelFolderFromKit, key: "whisper-\(settings.whisperModelID)")
-        }
-
+        let whisper = try await loadWhisperRuntime(modelFolder: folder, tokenizerFolder: tokenizer)
+        gigaAMRecognizers.removeAll()
         whisperKit = whisper
-        loadedWhisperModelID = settings.whisperModelID
-        DiagnosticTrace.write("Whisper runtime ready. modelFolder=\(whisper.value.modelFolder?.path ?? "nil")")
+        loadedWhisperModelID = id
         progress(.ready)
     }
 
@@ -245,13 +167,23 @@ actor ModelManager: ModelRuntimeManaging {
     }
 
     func transcribe(audioURL: URL, settings: AppSettings, progress: @escaping @Sendable (ModelAvailability.State) -> Void) async throws -> TranscriptionResultPayload {
-        try await prepareWhisper(settings: settings, progress: progress)
-        guard let whisperKit else {
-            throw AppFailure.transcriptionFailed("WhisperKit was not initialized.")
+        if let model = GigaAMModel(rawValue: settings.whisperModelID) {
+            let recognizer = try prepareGigaAM(model, progress: progress)
+            progress(.processing)
+            defer { progress(.ready) }
+            return try recognizer.transcribe(audioURL: audioURL)
         }
+        let whisperKit = try await liveWhisperRuntime(settings: settings, progress: progress).value
 
         let startedAt = ContinuousClock.now
-        let primaryOptions = DecodingOptions(
+        let samples = try AudioProcessor.loadAudioAsFloatArray(fromPath: audioURL.path)
+        let chunker = VADAudioChunker(windowPadding: 0, vad: whisperKit.voiceActivityDetector)
+        let chunks = try await chunker.chunkAll(
+            audioArray: samples,
+            maxChunkLength: whisperKit.featureExtractor.windowSamples ?? Constants.defaultWindowSamples,
+            decodeOptions: nil
+        )
+        var options = DecodingOptions(
             task: .transcribe,
             language: "ru",
             temperature: 0,
@@ -259,232 +191,175 @@ actor ModelManager: ModelRuntimeManaging {
             usePrefillPrompt: true,
             withoutTimestamps: true,
             wordTimestamps: false,
+            windowClipTime: 0,
             noSpeechThreshold: 0.6,
-            concurrentWorkerCount: 4,
-            // Without VAD chunking WhisperKit decodes only the first 30s window.
-            chunkingStrategy: .vad
+            concurrentWorkerCount: 4
         )
 
         DiagnosticTrace.write("Starting Whisper transcription for \(audioURL.lastPathComponent).")
-        let primaryText = try await transcribeText(
-            whisperKit: whisperKit.value,
-            audioURL: audioURL,
-            options: primaryOptions,
-            label: "primary"
-        )
-
-        let fallbackText: String
-        if primaryText.isEmpty {
-            let relaxedOptions = DecodingOptions(
-                task: .transcribe,
-                language: "ru",
-                temperature: 0,
-                temperatureFallbackCount: 4,
-                usePrefillPrompt: true,
-                detectLanguage: false,
-                withoutTimestamps: true,
-                wordTimestamps: false,
-                compressionRatioThreshold: nil,
-                logProbThreshold: nil,
-                firstTokenLogProbThreshold: nil,
-                noSpeechThreshold: nil,
-                concurrentWorkerCount: 4,
-                chunkingStrategy: .vad
-            )
-            fallbackText = try await transcribeText(
-                whisperKit: whisperKit.value,
-                audioURL: audioURL,
-                options: relaxedOptions,
-                label: "relaxed-ru"
-            )
-        } else {
-            fallbackText = primaryText
+        var text = try await transcribeText(whisperKit: whisperKit, chunks: chunks, options: options, label: "primary")
+        if text.isEmpty {
+            options.temperatureFallbackCount = 4
+            options.detectLanguage = false
+            options.compressionRatioThreshold = nil
+            options.logProbThreshold = nil
+            options.firstTokenLogProbThreshold = nil
+            options.noSpeechThreshold = nil
+            text = try await transcribeText(whisperKit: whisperKit, chunks: chunks, options: options, label: "relaxed-ru")
         }
 
-        let finalText: String
-        if fallbackText.isEmpty {
-            let detectOptions = DecodingOptions(
-                task: .transcribe,
-                language: nil,
-                temperature: 0,
-                temperatureFallbackCount: 4,
-                usePrefillPrompt: false,
-                detectLanguage: true,
-                withoutTimestamps: true,
-                wordTimestamps: false,
-                compressionRatioThreshold: nil,
-                logProbThreshold: nil,
-                firstTokenLogProbThreshold: nil,
-                noSpeechThreshold: nil,
-                concurrentWorkerCount: 4,
-                chunkingStrategy: .vad
-            )
-            finalText = try await transcribeText(
-                whisperKit: whisperKit.value,
-                audioURL: audioURL,
-                options: detectOptions,
-                label: "detect-language"
-            )
-        } else {
-            finalText = fallbackText
+        if text.isEmpty {
+            options.language = nil
+            options.usePrefillPrompt = false
+            options.detectLanguage = true
+            text = try await transcribeText(whisperKit: whisperKit, chunks: chunks, options: options, label: "detect-language")
         }
 
-        guard !finalText.isEmpty else {
+        guard !text.isEmpty else {
             DiagnosticTrace.write("Whisper transcription produced empty text after all attempts.")
             throw AppFailure.emptySpeech
         }
 
-        let logText = finalText.replacingOccurrences(of: "\n", with: "\\n")
-        DiagnosticTrace.write("Whisper transcription succeeded. length=\(finalText.count) text=\(logText)")
+        let logText = text.replacingOccurrences(of: "\n", with: "\\n")
+        DiagnosticTrace.write("Whisper transcription succeeded. length=\(text.count) text=\(logText)")
 
         return TranscriptionResultPayload(
-            text: finalText,
+            text: text,
             latency: startedAt.duration(to: .now),
             audioURL: audioURL
         )
     }
 
+    func transcribePreview(samples: [Float], settings: AppSettings) async throws -> String {
+        try Task.checkCancellation()
+        if let model = GigaAMModel(rawValue: settings.whisperModelID) {
+            let recognizer = try prepareGigaAM(model) { _ in }
+            try Task.checkCancellation()
+            return try recognizer.decode(samples)
+        }
+        let whisper = try await liveWhisperRuntime(settings: settings) { _ in }
+        try Task.checkCancellation()
+        let options = DecodingOptions(
+            task: .transcribe, language: "ru", temperature: 0, temperatureFallbackCount: 0,
+            usePrefillPrompt: true, withoutTimestamps: true, noSpeechThreshold: 0.6
+        )
+        let cancellation = PreviewCancellation()
+        return try await withTaskCancellationHandler {
+            let results = try await whisper.value.transcribe(audioArray: samples, decodeOptions: options) { _ in
+                cancellation.shouldContinue
+            }
+            return TranscriptionUtilities.mergeTranscriptionResults(results).text
+        } onCancel: {
+            cancellation.cancel()
+        }
+    }
+
+    func removeGigaAM(_ model: GigaAMModel) throws {
+        guard !isDownloadingModel else { throw AppFailure.alreadyBusy }
+        let directory = gigaAMDirectory(model)
+        for path in [directory, ModelDownload.stagingDirectory(for: directory)] where fileManager.fileExists(atPath: path.path) {
+            try fileManager.removeItem(at: path)
+        }
+        gigaAMRecognizers[model] = nil
+    }
+
+    func prepareGigaAM(_ model: GigaAMModel, progress: @escaping @Sendable (ModelAvailability.State) -> Void) throws -> GigaAMRecognizer {
+        if let recognizer = gigaAMRecognizers[model] { progress(.ready); return recognizer }
+        let directory = gigaAMDirectory(model)
+        guard model.isDownloaded(at: directory) else { throw missing(.speech(model.rawValue)) }
+        progress(.loading)
+        guard ModelDownload.verifiedCache(model, at: directory) else {
+            throw AppFailure.modelDownloadFailed("\(model.preset.title) is damaged. Open Models & Storage to review a replacement download.")
+        }
+        let recognizer = try GigaAMRecognizer(directory: directory)
+        whisperKit = nil
+        loadedWhisperModelID = nil
+        gigaAMRecognizers = [model: recognizer]
+        progress(.ready)
+        return recognizer
+    }
+
+    private func gigaAMDirectory(_ model: GigaAMModel) -> URL {
+        rootURL.appending(path: "gigaam").appending(path: model.rawValue)
+    }
+
+    private func missing(_ request: ModelDownloadPlan.Request) -> AppFailure {
+        .modelNotDownloaded(request.title)
+    }
+
+    private func downloadDirectory(_ request: ModelDownloadPlan.Request) -> URL {
+        switch request {
+        case .speech(let id):
+            if let model = GigaAMModel(rawValue: id) { return gigaAMDirectory(model) }
+            return rootURL.appending(path: "speech-models").appending(path: cacheKey(id))
+        case .text(let id):
+            return rootURL.appending(path: "text-models").appending(path: cacheKey(id))
+        }
+    }
+
+    private func cacheKey(_ id: String) -> String {
+        SHA256.hash(data: Data(id.utf8)).map { String(format: "%02x", $0) }.joined()
+    }
+
     func prepareQwen(settings: AppSettings, progress: @escaping @Sendable (ModelAvailability.State) -> Void) async throws -> ModelContainer {
-        if loadedQwenModelID != settings.qwenModelID {
-            qwenContainer = nil
-            loadedQwenModelID = nil
-        }
-
-        if let qwenContainer {
-            // Container already in memory — return immediately without emitting a progress
-            // event, so callers like finishRecordingAndProcess can manage state themselves.
-            DiagnosticTrace.write("Qwen container already initialized for model \(settings.qwenModelID).")
-            return qwenContainer
-        }
-
+        let id = settings.qwenModelID
+        if let qwenContainer, loadedQwenModelID == id { progress(.ready); return qwenContainer }
+        guard let directory = existingTextDirectory(id) else { throw missing(.text(id)) }
         if let preflightFailure = qwenRuntimePreflightFailure() {
-            DiagnosticTrace.write("Qwen runtime preflight failed: \(preflightFailure)")
             progress(.failed(preflightFailure))
             throw AppFailure.rewriteFailed(preflightFailure)
         }
-
-        let alreadyCached = existingQwenFingerprint(settings: settings)
-        // Show .loading immediately when cached — Hub still verifies files on disk but
-        // that should not look like a network download to the user.
-        progress(alreadyCached ? .loading : .downloading(0))
-        DiagnosticTrace.write("Preparing Qwen container for model \(settings.qwenModelID). cached=\(alreadyCached)")
-        try fileManager.createDirectory(at: rootURL, withIntermediateDirectories: true)
-        let rootURL = self.rootURL
-        let modelID = settings.qwenModelID
-        // Suppress Hub's file-verification progress when the model is already on disk —
-        // those callbacks look like a network download even though no bytes are fetched.
-        func makeDownloadProgressCallback() -> @Sendable (Double) -> Void {
-            if alreadyCached { return { _ in } }
-            return { fraction in progress(.downloading(fraction)) }
-        }
-        let loaded = try await loadQwenContainer(
-            rootURL: rootURL,
-            modelID: modelID,
-            downloadProgress: makeDownloadProgressCallback(),
-            onDownloadComplete: { progress(.loading) }
-        ) { message in
-            DiagnosticTrace.write(message)
-        }
-        // Store the container immediately so subsequent calls get the fast path,
-        // even if fingerprint writing below fails.
-        let container = loaded.container
+        progress(.loading)
+        let container = try await loadLocalTextModel(from: directory)
         qwenContainer = container
-        loadedQwenModelID = settings.qwenModelID
+        loadedQwenModelID = id
         progress(.ready)
-        // Persist a lightweight marker (file sizes only, no full SHA256 read) so
-        // cachedAvailability and preloadQwenIfCached know the model is on disk.
-        // Non-fatal: a failure here only means the next launch re-verifies files.
-        do {
-            try persistFingerprint(for: loaded.modelDirectory, key: "qwen-\(settings.qwenModelID)")
-        } catch {
-            DiagnosticTrace.write("Qwen fingerprint write failed (non-fatal): \(error.localizedDescription)")
-        }
         return container
     }
 
-    private func persistFingerprint(for directory: URL, key: String) throws {
-        let fingerprint = try buildFingerprint(for: directory)
-        let fingerprintURL = rootURL.appendingPathComponent("\(safeFileName(key)).json")
-        let data = try JSONEncoder().encode(fingerprint)
-        try data.write(to: fingerprintURL, options: .atomic)
-    }
-
-    /// Builds a lightweight fingerprint using file paths and sizes only — no file content
-    /// is read into memory. This is fast even for multi-GB model directories and avoids
-    /// OOM errors that SHA256 on large shards would cause.
-    private func buildFingerprint(for directory: URL) throws -> ModelFingerprint {
-        guard fileManager.fileExists(atPath: directory.path) else {
-            throw AppFailure.modelDownloadFailed("Model directory missing at \(directory.path)")
+    private func existingTextDirectory(_ id: String) -> URL? {
+        var directories = [downloadDirectory(.text(id))]
+        if let repo = Repo.ID(rawValue: id) {
+            let cache = HubCache(cacheDirectory: rootURL.appending(path: "hub"))
+            if let revision = cache.resolveRevision(repo: repo, kind: .model, ref: "main"),
+               let snapshot = try? cache.snapshotPath(repo: repo, kind: .model, commitHash: revision) {
+                directories.append(snapshot)
+            }
         }
-
-        let enumerator = fileManager.enumerator(
-            at: directory,
-            includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey],
-            options: [.skipsHiddenFiles]
-        )
-
-        var entries: [ModelFingerprint.Entry] = []
-        while let fileURL = enumerator?.nextObject() as? URL {
-            let values = try fileURL.resolvingSymlinksInPath().resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
-            guard values.isRegularFile == true else { continue }
-
-            let relativePath = fileURL.path.replacingOccurrences(of: directory.path + "/", with: "")
-            // sha256 field is kept for Codable compatibility but left empty —
-            // Hub's own download verification already ensures file integrity.
-            entries.append(.init(relativePath: relativePath, byteCount: Int64(values.fileSize ?? 0), sha256: ""))
+        return directories.first { directory in
+            let local = (try? fileManager.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)) ?? []
+            let present = Set(local.filter { fileManager.fileExists(atPath: $0.path) }.map(\.lastPathComponent))
+            let required: Set<String> = ["config.json", "tokenizer.json", "tokenizer_config.json"]
+            guard required.isSubset(of: present) else { return false }
+            if present.contains(ModelWeightIndex.filename) {
+                return ModelWeightIndex.isValid(in: directory, files: present)
+            }
+            return present.contains { $0.hasSuffix(".safetensors") }
         }
-
-        if entries.isEmpty {
-            throw AppFailure.modelDownloadFailed("Downloaded model folder is empty.")
-        }
-
-        return ModelFingerprint(entries: entries.sorted { $0.relativePath < $1.relativePath })
-    }
-
-    private func safeFileName(_ value: String) -> String {
-        value.replacingOccurrences(of: "/", with: "_")
-    }
-
-    private func existingWhisperDirectory(settings: AppSettings) -> URL? {
-        let explicit = rootURL
-            .appendingPathComponent("whisper-downloads/models/argmaxinc/whisperkit-coreml/openai_whisper-\(settings.whisperModelID)")
-        if fileManager.fileExists(atPath: explicit.path) {
-            return explicit
-        }
-
-        return nil
-    }
-
-    private func existingQwenFingerprint(settings: AppSettings) -> Bool {
-        let qwenFingerprint = rootURL.appendingPathComponent("qwen-\(safeFileName(settings.qwenModelID)).json")
-        return fileManager.fileExists(atPath: qwenFingerprint.path)
     }
 
     private func validatedWhisperDirectory(settings: AppSettings) -> URL? {
-        guard let directory = existingWhisperDirectory(settings: settings) else {
-            return nil
+        let id = settings.whisperModelID
+        let legacyNames = [id, "openai_whisper-\(id)"].filter { !$0.contains("/") && $0 != "." && $0 != ".." }
+        let legacy = rootURL.appending(path: "whisper-downloads/models/argmaxinc/whisperkit-coreml")
+        let directories = [downloadDirectory(.speech(id))] + legacyNames.map { legacy.appending(path: $0) }
+        return directories.first { folder in
+            ["AudioEncoder", "MelSpectrogram", "TextDecoder"].allSatisfy {
+                fileManager.fileExists(atPath: folder.appending(path: "\($0).mlmodelc/weights/weight.bin").path)
+                    || fileManager.fileExists(atPath: folder.appending(path: "\($0).mlpackage/Manifest.json").path)
+            } && availableWhisperTokenizer(in: folder, id: id) != nil
         }
+    }
 
-        let requiredRelativePaths = [
-            "AudioEncoder.mlmodelc/weights/weight.bin",
-            "MelSpectrogram.mlmodelc/weights/weight.bin",
-            "TextDecoder.mlmodelc/weights/weight.bin",
-        ]
-
-        let missingPaths = requiredRelativePaths.filter { relativePath in
-            let absolutePath = directory.appendingPathComponent(relativePath).path
-            return !fileManager.fileExists(atPath: absolutePath)
+    private func availableWhisperTokenizer(in modelFolder: URL, id: String) -> URL? {
+        let repository = ModelDownloadPlan.whisperTokenizerRepository(for: id)
+        let legacy = HubApiWrapper.shared.localRepoLocation(.init(id: repository))
+        let nested = HubApiWrapper(downloadBase: modelFolder).localRepoLocation(.init(id: repository))
+        return [modelFolder.appending(path: "tokenizer"), modelFolder, nested, legacy].first { folder in
+            ["tokenizer.json", "tokenizer_config.json"].allSatisfy {
+                fileManager.fileExists(atPath: folder.appending(path: $0).path)
+            }
         }
-
-        guard missingPaths.isEmpty else {
-            DiagnosticTrace.write(
-                "Whisper cache is incomplete for model \(settings.whisperModelID). Missing: \(missingPaths.joined(separator: ", "))."
-            )
-            try? fileManager.removeItem(at: directory)
-            return nil
-        }
-
-        return directory
     }
 
     private func qwenRuntimePreflightFailure() -> String? {
@@ -504,29 +379,17 @@ actor ModelManager: ModelRuntimeManaging {
         return "MLX Metal shaders not found (mlx.metallib missing next to executable). Run scripts/run-dev.sh to auto-download them."
     }
 
-    /// Downloads the Whisper model variant from HuggingFace and returns the local folder URL.
-    nonisolated private func downloadWhisperModel(
-        modelID: String,
-        downloadBase: URL,
-        onProgress: @escaping @Sendable (Double) -> Void
-    ) async throws -> URL {
-        try await WhisperKit.download(
-            variant: modelID,
-            downloadBase: downloadBase,
-            from: "argmaxinc/whisperkit-coreml",
-            progressCallback: { p in onProgress(p.fractionCompleted) }
-        )
-    }
-
-    /// Loads an already-downloaded Whisper model folder into memory and prewarns it.
-    nonisolated private func loadWhisperRuntime(modelFolder: URL) async throws -> WhisperRuntimeBox {
+    private func loadWhisperRuntime(modelFolder: URL, tokenizerFolder: URL) async throws -> WhisperRuntimeBox {
+        // WhisperKit checks a nested hub directory before the explicit tokenizer folder.
+        // Use only a folder where the preflight checks the same files that WhisperKit opens.
+        guard !fileManager.fileExists(atPath: tokenizerFolder.appending(path: "models").path) else {
+            throw AppFailure.modelDownloadFailed("The local tokenizer contains a nested cache. Review a replacement download.")
+        }
+        _ = try await AutoTokenizerWrapper.from(modelFolder: tokenizerFolder)
         let whisper = try await WhisperKit(
             WhisperKitConfig(
-                modelFolder: modelFolder.path,
-                logLevel: .debug,
-                prewarm: true,
-                load: true,
-                download: false
+                modelFolder: modelFolder.path, tokenizerFolder: tokenizerFolder,
+                logLevel: .debug, prewarm: true, load: true, download: false
             )
         )
         return WhisperRuntimeBox(value: whisper)
@@ -534,7 +397,7 @@ actor ModelManager: ModelRuntimeManaging {
 
     nonisolated private func transcribeText(
         whisperKit: WhisperKit,
-        audioURL: URL,
+        chunks: [AudioChunk],
         options: DecodingOptions,
         label: String
     ) async throws -> String {
@@ -542,7 +405,12 @@ actor ModelManager: ModelRuntimeManaging {
             "Whisper attempt \(label) started. language=\(options.language ?? "auto") usePrefill=\(options.usePrefillPrompt) detectLanguage=\(options.detectLanguage) noSpeechThreshold=\(options.noSpeechThreshold.map(String.init(describing:)) ?? "nil")"
         )
 
-        let results = try await whisperKit.transcribe(audioPath: audioURL.path, decodeOptions: options)
+        let decodedChunks = await whisperKit.transcribeWithOptions(
+            audioArrays: chunks.map(\.audioSamples),
+            decodeOptionsArray: Array(repeating: options, count: chunks.count)
+        )
+        // Surface a failed window instead of quietly returning a transcript with missing audio.
+        let results = try decodedChunks.flatMap { try $0.get() }
         let merged = TranscriptionUtilities.mergeTranscriptionResults(results)
         let text = merged.text.collapsingWhitespace()
         let segmentCount = results.reduce(into: 0) { $0 += $1.segments.count }

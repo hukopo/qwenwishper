@@ -19,6 +19,11 @@ enum StorageService {
         cacheBase().appendingPathComponent("Recordings")
     }
 
+    static func makeTranscriptRecoveryURL() -> URL {
+        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appending(path: "QwenWhisper/Recovered Text", directoryHint: .isDirectory)
+    }
+
     static func snapshot() async -> StorageSnapshot {
         await Task.detached(priority: .utility) {
             let appURL = Bundle.main.bundleURL

@@ -1,21 +1,23 @@
 import AVFoundation
 import Foundation
 
-final class AudioCaptureService: NSObject, AudioCapturing, @unchecked Sendable {
-    struct Recording {
+@MainActor
+final class AudioCaptureService: AudioCapturing {
+    struct Recording: Sendable {
         let url: URL
         let durationSeconds: TimeInterval
     }
 
     var onAudioLevel: ((Float) -> Void)?
+    var onSamples: (@Sendable ([Float]) -> Void)?
+    var isMicrophoneAvailable: Bool { MicrophoneLiveCaptureService.isInputAvailable }
+    private(set) var activeTranscriptArchive: TranscriptArchive?
 
+    private let capture = MicrophoneLiveCaptureService()
     private let fileManager: FileManager
     private let recordingsDirectory: URL
-    private var recorder: AVAudioRecorder?
-    private var activeURL: URL?
+    private var writer: DictationAudioWriter?
     private var stopTask: Task<Void, Never>?
-    private var recordingStartedAt: Date?
-    private var meterTimer: Timer?
 
     init(fileManager: FileManager = .default) {
         self.fileManager = fileManager
@@ -23,101 +25,121 @@ final class AudioCaptureService: NSObject, AudioCapturing, @unchecked Sendable {
             .appendingPathComponent("QwenWhisper/Recordings", isDirectory: true)
     }
 
-    func startRecording(maxDuration: Duration, onMaxDurationReached: @escaping @Sendable () -> Void) throws {
-        guard recorder == nil else {
-            throw AppFailure.alreadyBusy
-        }
-
+    func startRecording(
+        maxDuration: Duration,
+        onMaxDurationReached: @escaping @Sendable () -> Void,
+        onFailure: @escaping @Sendable (AppFailure) -> Void
+    ) throws {
+        guard writer == nil else { throw AppFailure.alreadyBusy }
         try fileManager.createDirectory(at: recordingsDirectory, withIntermediateDirectories: true)
+        let url = recordingsDirectory.appending(path: "\(UUID().uuidString).caf")
+        let writer = try DictationAudioWriter(url: url, onFailure: onFailure)
+        let sendPreviewSamples = onSamples
+        capture.onSamples = { samples in
+            writer.append(samples)
+            sendPreviewSamples?(samples)
+        }
+        capture.onAudioLevel = { [weak self] level in
+            Task { @MainActor in
+                guard let self, self.writer === writer else { return }
+                self.onAudioLevel?(level)
+            }
+        }
+        do {
+            try capture.start(onFailure: onFailure)
+        } catch {
+            capture.onSamples = nil
+            capture.onAudioLevel = nil
+            if let recording = try? writer.finish(), recording.durationSeconds == 0 {
+                try? fileManager.removeItem(at: url)
+            }
+            throw error
+        }
+        self.writer = writer
+        activeTranscriptArchive = TranscriptArchive.create(in: StorageService.makeTranscriptRecoveryURL())
+        stopTask = Task {
+            try? await Task.sleep(for: maxDuration)
+            guard !Task.isCancelled else { return }
+            onMaxDurationReached()
+        }
+        DiagnosticTrace.write("AudioCaptureService started recording to \(url.path).")
+    }
 
-        let targetURL = recordingsDirectory.appendingPathComponent(UUID().uuidString).appendingPathExtension("caf")
+    func stopRecording() throws -> Recording {
+        guard let writer else { throw AppFailure.recordingNotActive }
+        stopTask?.cancel()
+        stopTask = nil
+        capture.stop()
+        capture.onSamples = nil
+        capture.onAudioLevel = nil
+        self.writer = nil
+        activeTranscriptArchive = nil
+        let recording = try writer.finish()
+        DiagnosticTrace.write("AudioCaptureService saved \(recording.durationSeconds)s to \(recording.url.lastPathComponent).")
+        return recording
+    }
+
+    func cancelRecording() {
+        _ = try? stopRecording()
+    }
+}
+
+/// Writes the same mono 16 kHz PCM used by the live decoder to the final CAF.
+/// The serial queue owns the audio file so microphone callbacks don't perform disk I/O.
+final class DictationAudioWriter: @unchecked Sendable {
+    private let queue = DispatchQueue(label: "qwenwhisper.dictation.file", qos: .userInitiated)
+    private let url: URL
+    private let onFailure: (@Sendable (AppFailure) -> Void)?
+    private var file: AVAudioFile?
+    private var framesWritten: Int64 = 0
+    private var failure: (any Error)?
+
+    init(url: URL, onFailure: (@Sendable (AppFailure) -> Void)? = nil) throws {
+        self.url = url
+        self.onFailure = onFailure
         let settings: [String: Any] = [
             AVFormatIDKey: kAudioFormatLinearPCM,
-            AVSampleRateKey: 16_000,
+            AVSampleRateKey: LiveAudioCaptureSupport.targetSampleRate,
             AVNumberOfChannelsKey: 1,
             AVLinearPCMBitDepthKey: 16,
             AVLinearPCMIsBigEndianKey: false,
             AVLinearPCMIsFloatKey: false,
         ]
-        let recorder = try AVAudioRecorder(url: targetURL, settings: settings)
-        recorder.isMeteringEnabled = true
-        recorder.prepareToRecord()
-        guard recorder.record() else {
-            throw AppFailure.transcriptionFailed("Failed to start the audio recorder.")
-        }
+        file = try AVAudioFile(forWriting: url, settings: settings, commonFormat: .pcmFormatFloat32, interleaved: false)
+    }
 
-        DiagnosticTrace.write("AudioCaptureService started recording to \(targetURL.path).")
-
-        self.recorder = recorder
-        self.activeURL = targetURL
-        self.recordingStartedAt = Date()
-
-        meterTimer = Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { [weak self] _ in
-            guard let self, let recorder = self.recorder else { return }
-            recorder.updateMeters()
-            let level = recorder.averagePower(forChannel: 0)
-            self.onAudioLevel?(level)
-        }
-
-        stopTask = Task {
-            try? await Task.sleep(for: maxDuration)
-            guard !Task.isCancelled else { return }
-            DiagnosticTrace.write("AudioCaptureService max duration reached.")
-            onMaxDurationReached()
+    func append(_ samples: [Float]) {
+        guard !samples.isEmpty else { return }
+        queue.async {
+            guard let file = self.file, self.failure == nil else { return }
+            let frameCount = AVAudioFrameCount(samples.count)
+            guard let buffer = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: frameCount),
+                  let channel = buffer.floatChannelData?.pointee else {
+                self.reportFailure("Could not allocate an audio buffer.")
+                return
+            }
+            buffer.frameLength = frameCount
+            samples.withUnsafeBufferPointer { channel.update(from: $0.baseAddress!, count: $0.count) }
+            do {
+                try file.write(from: buffer)
+                self.framesWritten += Int64(frameCount)
+            } catch {
+                self.reportFailure(error.localizedDescription)
+            }
         }
     }
 
-    func stopRecording() throws -> Recording {
-        guard let recorder, let activeURL else {
-            throw AppFailure.recordingNotActive
-        }
-
-        stopTask?.cancel()
-        stopTask = nil
-        meterTimer?.invalidate()
-        meterTimer = nil
-
-        recorder.stop()
-        self.recorder = nil
-        self.activeURL = nil
-
-        let recorderDuration = recorder.currentTime
-        let fileDuration = Self.fileDurationSeconds(for: activeURL)
-        let wallClockDuration = recordingStartedAt.map { Date().timeIntervalSince($0) } ?? 0
-        recordingStartedAt = nil
-        let resolvedDuration = max(fileDuration, recorderDuration, wallClockDuration)
-        let recording = Recording(url: activeURL, durationSeconds: resolvedDuration)
-        let byteCount = (try? fileManager.attributesOfItem(atPath: activeURL.path)[.size] as? NSNumber)?.intValue ?? 0
-        DiagnosticTrace.write(
-            """
-            AudioCaptureService stopped recording. file=\(activeURL.lastPathComponent) resolvedDuration=\(String(format: "%.2f", recording.durationSeconds))s recorderCurrentTime=\(String(format: "%.2f", recorderDuration))s fileDuration=\(String(format: "%.2f", fileDuration))s wallClockDuration=\(String(format: "%.2f", wallClockDuration))s size=\(byteCount) bytes.
-            """
-        )
-        return recording
+    private func reportFailure(_ message: String) {
+        let error = AppFailure.recordingSaveFailed(message)
+        failure = error
+        onFailure?(error)
     }
 
-    func cancelRecording() {
-        stopTask?.cancel()
-        stopTask = nil
-        meterTimer?.invalidate()
-        meterTimer = nil
-        recorder?.stop()
-        DiagnosticTrace.write("AudioCaptureService cancelled recording.")
-        recorder = nil
-        activeURL = nil
-        recordingStartedAt = nil
-    }
-
-    private static func fileDurationSeconds(for url: URL) -> TimeInterval {
-        guard let audioFile = try? AVAudioFile(forReading: url) else {
-            return 0
+    func finish() throws -> AudioCaptureService.Recording {
+        try queue.sync {
+            file = nil
+            if let failure { throw failure }
+            return .init(url: url, durationSeconds: Double(framesWritten) / LiveAudioCaptureSupport.targetSampleRate)
         }
-
-        let format = audioFile.processingFormat
-        guard format.sampleRate > 0 else {
-            return 0
-        }
-
-        return Double(audioFile.length) / format.sampleRate
     }
 }

@@ -20,12 +20,14 @@ let package = Package(
         .package(url: "https://github.com/ml-explore/mlx-swift-lm", .upToNextMinor(from: "3.32.3")),
         .package(url: "https://github.com/huggingface/swift-huggingface", from: "1.0.0"),
         .package(url: "https://github.com/huggingface/swift-transformers", .upToNextMinor(from: "1.3.5")),
+        .package(url: "https://github.com/vlsi/sherpa-onnx-apple-arm64", exact: "1.13.2"),
     ],
     targets: [
         .executableTarget(
             name: "QwenWhisperApp",
             dependencies: [
                 "WhisperBridge",
+                .product(name: "SherpaOnnx", package: "sherpa-onnx-apple-arm64"),
                 .product(name: "KeyboardShortcuts", package: "KeyboardShortcuts"),
                 .product(name: "Tokenizers", package: "swift-transformers"),
                 .product(name: "HuggingFace", package: "swift-huggingface"),

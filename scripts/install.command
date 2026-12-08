@@ -30,6 +30,8 @@ cp -R "$APP_SRC" "$APP_DEST"
 # Remove macOS quarantine so the app opens without "damaged" errors.
 echo "Removing quarantine attribute…"
 xattr -cr "$APP_DEST"
+# Invalidate the system icon cache after replacing the installed bundle.
+touch -m "$APP_DEST"
 
 echo ""
 echo "✓ QwenWhisper installed to /Applications"

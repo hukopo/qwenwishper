@@ -14,16 +14,21 @@ final class PanelState: ObservableObject {
 final class FloatingStatusPanel {
     // Fixed panel sizes — avoids relying on fittingSize before SwiftUI finishes layout.
     private static let pipelineSize = CGSize(width: 56, height: 42)
+    private static let dictationSize = CGSize(width: 438, height: 122)
+    private static let waveformSize = CGSize(width: 438, height: 64)
     // text(190) + spacing(10) + button(20) + h-pad(24) = 244; 2-line text + v-pad = 52
     private static let resultSize = CGSize(width: 248, height: 52)
+    private static let recoverySize = CGSize(width: 464, height: 286)
 
     private var panel: NSPanel?
+    private weak var controller: AppController?
     let state = PanelState()
     private var cancellables = Set<AnyCancellable>()
     private var currentStatus: PipelineStatus = .idle
     private var resultHideTask: Task<Void, Never>?
 
     func setup(controller: AppController) {
+        self.controller = controller
         let contentView = FloatingStatusView(controller: controller, state: state) { [weak controller] in
             controller?.dismissError()
         }
@@ -52,11 +57,11 @@ final class FloatingStatusPanel {
                 guard let self else { return }
                 let wasLive = self.currentStatus.isLive
                 self.updateForStatus(status)
-                // Live session ended: put what was heard into the clipboard and show it.
-                if wasLive, !status.isLive, let text = controller?.latestLiveTranslationText, !text.isEmpty {
+                if wasLive, !status.isLive,
+                   let result = controller?.liveTranslationSnapshot, result.isFinal, !result.translatedText.isEmpty {
                     NSPasteboard.general.clearContents()
-                    NSPasteboard.general.setString(text, forType: .string)
-                    self.showResult(text)
+                    NSPasteboard.general.setString(result.translatedText, forType: .string)
+                    self.showResult(result.translatedText)
                 }
             }
             .store(in: &cancellables)
@@ -85,11 +90,21 @@ final class FloatingStatusPanel {
 
     private func updateForStatus(_ status: PipelineStatus) {
         currentStatus = status
+        if case .error = status {
+            resultHideTask?.cancel()
+            state.resultText = nil
+            show()
+            return
+        }
+        if state.resultText != nil, status == .recording || status == .loadingModels || status.isLive {
+            dismissResult()
+            return
+        }
         guard state.resultText == nil else { return }
         switch status {
-        case .recording, .liveCapturing, .transcribing, .liveTranscribing, .rewriting, .liveTranslating, .pasting, .error:
+        case .recording, .loadingModels, .liveCapturing, .transcribing, .liveTranscribing, .rewriting, .liveTranslating, .pasting, .error:
             show()
-        case .idle, .checkingPermissions, .loadingModels:
+        case .idle, .checkingPermissions:
             hide()
         }
     }
@@ -116,7 +131,17 @@ final class FloatingStatusPanel {
 
     private func show() {
         guard let panel else { return }
-        let size = state.resultText != nil || currentStatus.isLive ? Self.resultSize : Self.pipelineSize
+        let size = if case .error = currentStatus, controller?.recordingRecovery != nil {
+            Self.recoverySize
+        } else if case .error = currentStatus {
+            Self.resultSize
+        } else if state.resultText != nil || currentStatus == .loadingModels || currentStatus.isLive {
+            Self.resultSize
+        } else if currentStatus == .recording {
+            controller?.settings.liveDictationPreviewEnabled == false ? Self.waveformSize : Self.dictationSize
+        } else {
+            Self.pipelineSize
+        }
         positionPanel(panel, size: size)
         if !panel.isVisible {
             state.isVisible = false

@@ -59,17 +59,10 @@ enum TranslationTargetLanguage: String, Codable, CaseIterable, Sendable, Identif
         }
     }
 
-    var promptName: String {
-        title
-    }
-
     var usesWhisperNativeTranslation: Bool {
         self == .english
     }
 
-    var needsQwen: Bool {
-        self != .english && self != .original
-    }
 }
 
 struct TranscriptionResultPayload: Sendable, Equatable {
@@ -101,8 +94,10 @@ struct DictationSnapshot: Sendable, Equatable {
 }
 
 struct LiveTranslationSnapshot: Sendable, Equatable {
+    var configuration: LiveTranslationConfiguration
     var transcriptText: String
     var translatedText: String
+    var isFinal: Bool
     var finishedAt: Date
 }
 
@@ -191,13 +186,19 @@ enum PipelineStatus: Equatable {
 }
 
 enum AppFailure: LocalizedError, Equatable {
+    case microphoneUnavailable
     case microphoneDenied
+    case microphoneInterrupted
     case screenCaptureDenied
+    case systemAudioInterrupted(String)
     case accessibilityDenied
     case alreadyBusy
     case recordingNotActive
+    case recordingSaveFailed(String)
+    case transcriptSaveFailed(String)
     case liveTranslationNotActive
     case emptySpeech
+    case modelNotDownloaded(String)
     case modelDownloadFailed(String)
     case transcriptionFailed(String)
     case rewriteFailed(String)
@@ -206,20 +207,32 @@ enum AppFailure: LocalizedError, Equatable {
 
     var errorDescription: String? {
         switch self {
+        case .microphoneUnavailable:
+            "Microphone unavailable."
         case .microphoneDenied:
             "Microphone access is required."
+        case .microphoneInterrupted:
+            "The microphone connection changed. Start a new recording."
         case .screenCaptureDenied:
             "Screen Recording access is required for system-audio capture."
+        case .systemAudioInterrupted(let message):
+            "System audio was interrupted. \(message)"
         case .accessibilityDenied:
             "Accessibility access is required for text insertion."
         case .alreadyBusy:
             "The dictation pipeline is already processing another request."
         case .recordingNotActive:
             "Recording is not active."
+        case .recordingSaveFailed(let message):
+            "Could not save the recording. \(message)"
+        case .transcriptSaveFailed(let message):
+            "Could not save the recognized text. \(message)"
         case .liveTranslationNotActive:
             "Live translation is not active."
         case .emptySpeech:
             "No speech was detected."
+        case .modelNotDownloaded(let title):
+            "\(title) is not downloaded. Open Settings → Models & Storage to review its download."
         case .modelDownloadFailed(let message):
             "Model download failed: \(message)"
         case .transcriptionFailed(let message):

@@ -61,12 +61,16 @@ struct HotkeyDescriptor: Codable, Equatable, Sendable {
 }
 
 struct AppSettings: Codable, Equatable, Sendable {
+    static let recordingSecondsRange = 5...3_600
+    private static let defaultRecordingSeconds = 900
+    private static let legacyDefaultRecordingSeconds = 120
+
     static let defaults = AppSettings(
         hotkey: HotkeyDescriptor.Preset.commandShiftSpace.descriptor,
         launchAtLogin: false,
         didPromptLaunchAtLogin: false,
         pasteDelayMs: 120,
-        maxRecordingSeconds: 120,
+        maxRecordingSeconds: defaultRecordingSeconds,
         liveAudioSource: .microphone,
         liveTranslationTargetLanguage: .original,
         liveTranslationIntervalMs: 1_200,
@@ -83,14 +87,15 @@ struct AppSettings: Codable, Equatable, Sendable {
     var didPromptLaunchAtLogin: Bool
     var pasteDelayMs: Int
     var maxRecordingSeconds: Int
+    var liveDictationPreviewEnabled = true
     var liveAudioSource: AudioInputSource
     var liveTranslationTargetLanguage: TranslationTargetLanguage
     var liveTranslationIntervalMs: Int
-    /// Hotkey toggles live mode (text shown while speaking, pasted on stop) instead of record-then-transcribe.
+    /// Selects which mode the global hotkey starts.
     var hotkeyStartsLive = false
     var whisperModelID: String
     var qwenModelID: String
-    /// When false the Qwen rewrite step is skipped entirely; Whisper text is pasted as-is.
+    /// Controls dictation cleanup. Live translation uses its configured translator independently.
     var qwenEnabled: Bool
     var loggingEnabled: Bool
     var promptPresets: [PromptPreset]
@@ -140,7 +145,12 @@ struct AppSettings: Codable, Equatable, Sendable {
         launchAtLogin = try container.decode(Bool.self, forKey: .launchAtLogin)
         didPromptLaunchAtLogin = try container.decode(Bool.self, forKey: .didPromptLaunchAtLogin)
         pasteDelayMs = try container.decode(Int.self, forKey: .pasteDelayMs)
-        maxRecordingSeconds = try container.decode(Int.self, forKey: .maxRecordingSeconds)
+        let storedRecordingSeconds = try container.decode(Int.self, forKey: .maxRecordingSeconds)
+        let recordingLimitVersion = try container.decodeIfPresent(Int.self, forKey: .recordingLimitVersion) ?? 0
+        maxRecordingSeconds = recordingLimitVersion == 0 && storedRecordingSeconds == Self.legacyDefaultRecordingSeconds
+            ? Self.defaultRecordingSeconds
+            : storedRecordingSeconds
+        liveDictationPreviewEnabled = (try? container.decode(Bool.self, forKey: .liveDictationPreviewEnabled)) ?? true
         liveAudioSource = (try? container.decode(AudioInputSource.self, forKey: .liveAudioSource)) ?? .microphone
         liveTranslationTargetLanguage = (try? container.decode(
             TranslationTargetLanguage.self,
@@ -175,7 +185,8 @@ struct AppSettings: Codable, Equatable, Sendable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case hotkey, launchAtLogin, didPromptLaunchAtLogin, pasteDelayMs, maxRecordingSeconds
+        case hotkey, launchAtLogin, didPromptLaunchAtLogin, pasteDelayMs, maxRecordingSeconds, recordingLimitVersion
+        case liveDictationPreviewEnabled
         case liveAudioSource, liveTranslationTargetLanguage, liveTranslationIntervalMs, hotkeyStartsLive
         case whisperModelID, qwenModelID, qwenEnabled, loggingEnabled
         case promptPresets, selectedPresetID
@@ -189,6 +200,8 @@ struct AppSettings: Codable, Equatable, Sendable {
         try container.encode(didPromptLaunchAtLogin, forKey: .didPromptLaunchAtLogin)
         try container.encode(pasteDelayMs, forKey: .pasteDelayMs)
         try container.encode(maxRecordingSeconds, forKey: .maxRecordingSeconds)
+        try container.encode(1, forKey: .recordingLimitVersion)
+        try container.encode(liveDictationPreviewEnabled, forKey: .liveDictationPreviewEnabled)
         try container.encode(liveAudioSource, forKey: .liveAudioSource)
         try container.encode(liveTranslationTargetLanguage, forKey: .liveTranslationTargetLanguage)
         try container.encode(liveTranslationIntervalMs, forKey: .liveTranslationIntervalMs)

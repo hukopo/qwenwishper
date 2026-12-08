@@ -36,25 +36,27 @@ ensure_mlx_metallib() {
   echo "✓ mlx.metallib saved to .build/mlx.metallib ($(du -sh "$MLX_METALLIB_CACHE" | cut -f1))"
 }
 
-# Kill any running instance
-pkill -x "$EXECUTABLE_NAME" 2>/dev/null && sleep 0.5 || true
-
 # Ensure MLX Metal shaders are available before building the bundle.
 ensure_mlx_metallib
 
 # Build (debug by default; pass --release for optimised build)
 cd "$ROOT_DIR"
+BUILD_FLAGS=()
 if [[ "${1:-}" == "--release" ]]; then
-  swift build -c release
-  SRC="$ROOT_DIR/.build/arm64-apple-macosx/release/$EXECUTABLE_NAME"
-else
-  swift build
-  SRC="$ROOT_DIR/.build/arm64-apple-macosx/debug/$EXECUTABLE_NAME"
+  BUILD_FLAGS+=(-c release)
 fi
+if xcrun -sdk macosx metal --version &>/dev/null; then
+  BUILD_FLAGS+=(--build-system swiftbuild)
+fi
+swift build "${BUILD_FLAGS[@]}"
+BIN_DIR="$(swift build "${BUILD_FLAGS[@]}" --show-bin-path)"
 
 # Assemble a minimal app bundle in dist/
+pkill -x "$EXECUTABLE_NAME" 2>/dev/null && sleep 0.5 || true
 mkdir -p "$MACOS_DIR" "$CONTENTS_DIR/Resources"
-cp "$SRC" "$MACOS_DIR/$EXECUTABLE_NAME"
+cp "$ROOT_DIR/scripts/macos/AppIcon.icns" "$CONTENTS_DIR/Resources/"
+cp "$BIN_DIR/$EXECUTABLE_NAME" "$MACOS_DIR/$EXECUTABLE_NAME"
+cp "$BIN_DIR/libonnxruntime.dylib" "$MACOS_DIR/"
 chmod +x "$MACOS_DIR/$EXECUTABLE_NAME"
 
 # Copy MLX Metal shaders next to the executable so MLX can load them.
@@ -62,12 +64,10 @@ if [[ -f "$MLX_METALLIB_CACHE" ]]; then
   cp "$MLX_METALLIB_CACHE" "$MACOS_DIR/mlx.metallib"
 fi
 
-# Copy SwiftPM resource bundles into Contents/Resources — that is where the
-# generated Bundle.module accessor looks them up. Without them the app traps with
-# "could not load resource bundle" (opening Settings crashes on the hotkey recorder).
-BIN_DIR="$(dirname "$SRC")"
+# SwiftBuild's Bundle.module accessor looks in Contents/Resources. Native dev
+# builds can also find the resources at their original build path.
 for bundle in "$BIN_DIR"/*.bundle(N); do
-  cp -R "$bundle" "$CONTENTS_DIR/Resources/"
+  ditto "$bundle" "$CONTENTS_DIR/Resources/$(basename "$bundle")"
   echo "✓ bundled $(basename "$bundle")"
 done
 
@@ -79,6 +79,7 @@ cat > "$CONTENTS_DIR/Info.plist" <<EOF
   <key>CFBundleExecutable</key>        <string>$EXECUTABLE_NAME</string>
   <key>CFBundleIdentifier</key>        <string>$BUNDLE_ID</string>
   <key>CFBundleName</key>              <string>QwenWhisper</string>
+  <key>CFBundleIconFile</key>          <string>AppIcon.icns</string>
   <key>CFBundlePackageType</key>       <string>APPL</string>
   <key>CFBundleShortVersionString</key><string>dev</string>
   <key>LSMinimumSystemVersion</key>    <string>14.0</string>
@@ -94,12 +95,16 @@ DEV_IDENTITY="QwenWhisper Dev"
 if security find-certificate -c "$DEV_IDENTITY" >/dev/null 2>&1; then
   # metallib sits in Contents/MacOS, so codesign treats it as nested code that must be signed first.
   [[ -f "$MACOS_DIR/mlx.metallib" ]] && codesign --force --sign "$DEV_IDENTITY" "$MACOS_DIR/mlx.metallib"
+  codesign --force --sign "$DEV_IDENTITY" "$MACOS_DIR/libonnxruntime.dylib"
   codesign --force --sign "$DEV_IDENTITY" --identifier "$BUNDLE_ID" "$APP_DIR"
 else
   echo "⚠ No '$DEV_IDENTITY' cert — run scripts/make-dev-cert.sh once, or permissions reset every build."
   [[ -f "$MACOS_DIR/mlx.metallib" ]] && codesign --force --sign - "$MACOS_DIR/mlx.metallib"
+  codesign --force --sign - "$MACOS_DIR/libonnxruntime.dylib"
   codesign --force --sign - "$APP_DIR"
 fi
 
+# Invalidate the system icon cache after updating an existing bundle in place.
+touch -m "$APP_DIR"
 echo "Launching $APP_DIR …"
 open "$APP_DIR"
