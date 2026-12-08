@@ -69,5 +69,32 @@ enum ModelCatalog {
             estimatedWeightBytes: 1_722_271_785,
             estimatedDownloadBytes: 1_749_079_691
         ),
+        ModelPreset(
+            kind: .qwen,
+            title: "Qwen3.5 0.8B OptiQ",
+            modelID: "mlx-community/Qwen3.5-0.8B-OptiQ-4bit",
+            description: "Same small model, smarter quantization: sensitive layers kept at 8-bit.",
+            recommendedFor: "Better cleanup at almost the same speed",
+            estimatedWeightBytes: 865_990_111,
+            estimatedDownloadBytes: 886_129_146
+        ),
+        ModelPreset(
+            kind: .qwen,
+            title: "Qwen3.5 2B OptiQ",
+            modelID: "mlx-community/Qwen3.5-2B-OptiQ-4bit",
+            description: "2B with sensitivity-aware quantization. Closer to full-precision quality.",
+            recommendedFor: "Rewrite quality over speed",
+            estimatedWeightBytes: 2_243_044_840,
+            estimatedDownloadBytes: 2_263_194_536
+        ),
+        ModelPreset(
+            kind: .qwen,
+            title: "Qwen3.5 4B",
+            modelID: "mlx-community/Qwen3.5-4B-4bit",
+            description: "Best quality here. Slower; needs ~4 GB of free memory.",
+            recommendedFor: "Long texts and translation quality",
+            estimatedWeightBytes: 3_034_300_695,
+            estimatedDownloadBytes: 3_061_130_647
+        ),
     ]
 }

@@ -151,3 +151,26 @@ func liveTranscriptionAudioShowsWordsWhileSpeakingAndEndsWithFullText() async th
     }
     #expect(!interruptedArchive.recovery().transcript.isEmpty)
 }
+
+/// Downloads every Qwen preset into a temporary cache and checks it loads and rewrites text.
+/// Run with: RUN_QWEN_PRESET_TESTS=1 swift test --filter qwenPresetsLoadAndRewrite
+@Test(.enabled(if: ProcessInfo.processInfo.environment["RUN_QWEN_PRESET_TESTS"] == "1"), .timeLimit(.minutes(60)))
+func qwenPresetsLoadAndRewrite() async throws {
+    for preset in ModelCatalog.qwenPresets {
+        let cache = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: cache) }
+        let manager = ModelManager(rootURL: cache)
+        try await manager.installDownload(try await ModelDownloadPlan.review(.text(preset.modelID))) { _ in }
+        var settings = AppSettings.defaults
+        settings.qwenModelID = preset.modelID
+        let container = try await manager.prepareQwen(settings: settings) { _ in }
+        let result = try await rewriteText(
+            modelContainer: container,
+            inputText: "ну короче привет мир как дела",
+            locale: Locale(identifier: "ru_RU"),
+            mode: .aggressive
+        ) { _ in }
+        print("\(preset.title): \(result.latency) → \(result.rewrittenText)")
+        #expect(!result.rewrittenText.isEmpty, "\(preset.title) returned empty text")
+    }
+}
